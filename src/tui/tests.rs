@@ -1,6 +1,7 @@
 //! Tests of the whole program without a terminal and without a daemon: keys
 //! go in, requests and pictures come out.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -12,12 +13,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::app::{App, Call, Errand};
+use super::composer::Field;
+use super::pictures::Pictures;
 use super::theme::ThemeName;
 use super::view;
 use crate::db::folders::FolderCounts;
 use crate::db::search::SearchHit;
 use crate::db::senders::Sender;
 use crate::ipc::{Event, Topic};
+use crate::mail::links::Link;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
@@ -283,6 +287,7 @@ fn message_view(hit: &SearchHit) -> MessageView {
         },
         is_cut: false,
         attachments: Vec::new(),
+        link_count: 0,
         is_new_sender: false,
     }
 }
@@ -1129,29 +1134,222 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.sees("From     other@example.com");
 }
 
-#[test]
-fn test_file_is_saved_elsewhere_after_a_failure_and_its_end_is_visible() {
+/// One open message with these files.
+fn with_files(names: &[&str]) -> Lab {
     let mut lab = Lab::new(&["One"]);
     lab.key(KeyCode::Enter);
-    let file = Attachment {
+    let message_id = lab.hits[0].message.id;
+    let files = names.iter().map(|name| Attachment {
         id: AttachmentId::new(),
-        message_id: lab.hits[0].message.id,
-        filename: "plan.txt".into(),
+        message_id,
+        filename: (*name).into(),
         content_type: "text/plain".into(),
         content_id: None,
         size_bytes: 5,
         disposition: AttachmentDisposition::Attachment,
-        storage_path: "/x/plan.txt".into(),
+        storage_path: format!("/x/{name}"),
         created_at: Utc::now(),
+    });
+    lab.app.reader.as_mut().unwrap().messages[0].attachments = files.collect();
+    lab
+}
+
+/// Answer the request for a file of the open message.
+fn reply_file(lab: &mut Lab, text: Option<&str>) {
+    let Some(Op::AttachmentGet { id }) = lab.calls.last().map(|call| call.op.clone()) else {
+        panic!("no file is wanted");
     };
-    lab.app.reader.as_mut().unwrap().messages[0].attachments = vec![file.clone()];
-    lab.press("o");
+    let mut files = lab.app.reader.as_ref().unwrap().messages[0]
+        .attachments
+        .iter();
     let view = AttachmentView {
-        attachment: file,
-        text: Some("line\n".repeat(60)),
+        attachment: files.find(|file| file.id == id).unwrap().clone(),
+        text: text.map(str::to_string),
         is_cut: true,
     };
     lab.reply(Ok(serde_json::to_value(view).unwrap()));
+}
+
+#[test]
+fn test_head_of_a_message_names_its_files_and_links() {
+    let mut lab = with_files(&["a.txt"]);
+    lab.sees("Files  a.txt (5 B)  see it: o");
+    assert!(!lab.screen().contains("Links"));
+    let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut lab = with_files(&names);
+    lab.app.reader.as_mut().unwrap().messages[0].link_count = 3;
+    lab.sees("5.txt (5 B)");
+    lab.sees("and 2 more  see them: o  save all: S");
+    lab.sees("Links  3  open: l");
+    assert!(!lab.screen().contains("6.txt"));
+}
+
+#[test]
+fn test_files_of_a_message_are_seen_one_after_the_other() {
+    let mut lab = with_files(&["a.txt", "b.txt"]);
+    lab.press("o");
+    lab.sees("b.txt");
+    lab.key(KeyCode::Enter);
+    reply_file(&mut lab, Some("first text"));
+    lab.sees("1 of 2  a.txt");
+    lab.press("p");
+    lab.sees("There is no other file");
+    lab.press("n");
+    reply_file(&mut lab, Some("second text"));
+    lab.sees("2 of 2  b.txt");
+    lab.sees("second text");
+    lab.press("n");
+    assert!(lab.calls.is_empty());
+    lab.press("p");
+    reply_file(&mut lab, Some("first text"));
+    lab.sees("first text");
+}
+
+#[test]
+fn test_picture_is_shown_when_it_is_read_and_hidden_behind_a_question() {
+    let mut lab = with_files(&["a.png", "b.png"]);
+    let picture = || {
+        let points = image::RgbImage::from_fn(100, 100, |_, y| image::Rgb([200 - y as u8; 3]));
+        Pictures::half_blocks().prepare(points, None)
+    };
+    lab.press("o");
+    lab.key(KeyCode::Enter);
+    reply_file(&mut lab, None);
+    lab.sees("Loading ...");
+    let path = PathBuf::from("/x/a.png");
+    assert_eq!(lab.app.errands, [Errand::ReadPicture(path.clone())]);
+    assert!(!lab.app.on_tick());
+    lab.app.show_picture(&path, Ok(Some(picture())));
+    lab.sees("▀");
+    assert!(lab.app.on_tick());
+    lab.press("o");
+    lab.sees("Open a.png with another program?");
+    assert!(!lab.screen().contains('▀'));
+    lab.press("n");
+    lab.sees("▀");
+
+    lab.press("n");
+    reply_file(&mut lab, None);
+    // The answer for the file before comes too late.
+    lab.app.show_picture(&path, Ok(Some(picture())));
+    lab.sees("Loading ...");
+    let path = PathBuf::from("/x/b.png");
+    lab.app.show_picture(&path, Ok(None));
+    lab.sees("This file is not text and not a picture.");
+    lab.app.show_picture(&path, Err("it is too large".into()));
+    lab.sees("There is no picture to show: it is too large.");
+}
+
+#[test]
+fn test_all_files_are_saved_into_one_folder() {
+    let mut lab = with_files(&["a.txt", "b.txt"]);
+    lab.press("S");
+    lab.sees("Save all files of the message");
+    lab.control('u');
+    lab.press("/tmp/new");
+    lab.key(KeyCode::Enter);
+    match &lab.calls[0].op {
+        Op::AttachmentExportAll {
+            message_id,
+            directory,
+        } => {
+            assert_eq!(*message_id, lab.hits[0].message.id);
+            assert_eq!(directory, Path::new("/tmp/new"));
+        }
+        other => panic!("expected a copy, found {other:?}"),
+    }
+    lab.reply(Ok(json!(["/tmp/new/a.txt", "/tmp/new/b.txt"])));
+    lab.sees("Saved 2 files in /tmp/new");
+}
+
+fn link(text: &str, url: &str, named_host: Option<&str>) -> Link {
+    Link {
+        text: text.into(),
+        url: url.into(),
+        named_host: named_host.map(str::to_string),
+    }
+}
+
+/// One open message whose links were asked for.
+fn with_links(links: &[Link]) -> Lab {
+    let mut lab = with_files(&[]);
+    lab.app.reader.as_mut().unwrap().messages[0].link_count = links.len();
+    lab.press("l");
+    lab.reply(Ok(serde_json::to_value(links).unwrap()));
+    lab
+}
+
+#[test]
+fn test_link_opens_only_after_its_address_was_shown() {
+    let evil = "https://evil.example/login";
+    let mut lab = with_links(&[
+        link("paypal.com", evil, Some("paypal.com")),
+        link("", "https://a.example/x", None),
+    ]);
+    lab.sees("https://a.example/x");
+    lab.sees("evil.example");
+    lab.key(KeyCode::Enter);
+    lab.sees("Open evil.example in the browser?");
+    lab.sees(evil);
+    lab.sees("The words of the link name another site: paypal.com");
+    assert!(lab.app.errands.is_empty());
+    lab.press("y");
+    assert_eq!(lab.app.errands, [Errand::Open(evil.into())]);
+}
+
+#[test]
+fn test_mail_link_starts_a_message_and_no_link_says_so() {
+    let lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
+    let composer = lab.app.composer.as_ref().unwrap();
+    assert_eq!(composer.line(Field::To).text(), "help@a.example");
+    let mut lab = with_files(&[]);
+    lab.press("l");
+    lab.sees("This message has no links");
+    assert!(lab.calls.is_empty());
+}
+
+#[test]
+fn test_dropped_files_are_attached_and_one_can_be_removed() {
+    let directory = tempfile::tempdir().unwrap();
+    let names = ["a.txt", "b c.txt"];
+    for name in names {
+        std::fs::write(directory.path().join(name), "x").unwrap();
+    }
+    let root = directory.path().display();
+    let mut lab = Lab::new(&[]);
+    lab.press("c");
+    lab.app.on_paste(&format!("{root}/a.txt '{root}/b c.txt'"));
+    lab.sees("Attached: a.txt, b c.txt. Remove: ctrl-r");
+    lab.app.on_paste("ann@example.com");
+    let files = |lab: &Lab| {
+        let composer = lab.app.composer.as_ref().unwrap();
+        let files = composer.files.iter();
+        files.map(|file| file.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(files(&lab), names);
+    lab.control('r');
+    lab.sees("Remove a file");
+    lab.key(KeyCode::Enter);
+    assert_eq!(files(&lab), ["b c.txt"]);
+    lab.control('r');
+    assert!(files(&lab).is_empty());
+    lab.control('r');
+    lab.sees("This message has no files");
+
+    lab.control('a');
+    lab.app.on_paste(&format!("{root}/b\\ c.txt"));
+    lab.key(KeyCode::Enter);
+    assert_eq!(files(&lab), ["b c.txt"]);
+    let to = lab.app.composer.as_ref().unwrap().line(Field::To);
+    assert_eq!(to.text(), "ann@example.com");
+}
+
+#[test]
+fn test_file_is_saved_elsewhere_after_a_failure_and_its_end_is_visible() {
+    let mut lab = with_files(&["plan.txt"]);
+    lab.press("o");
+    reply_file(&mut lab, Some(&"line\n".repeat(60)));
     lab.press("G");
     lab.sees("This is the first part of the file.");
     lab.press("s");

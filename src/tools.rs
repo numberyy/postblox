@@ -90,10 +90,15 @@ pub struct Read {
     #[arg(long, default_value_t = 20_000)]
     #[serde(default = "twenty_thousand")]
     pub limit: usize,
+    /// Also give the links whose address the text does not show. Without
+    /// this, `links_not_shown` has their number.
+    #[arg(long)]
+    #[serde(default)]
+    pub links: bool,
 }
 
 /// Get a file of a message: its path on this computer, and the first part of
-/// the content if it is text.
+/// the content if it is text. An MCP client also gets a picture as a picture.
 #[derive(Debug, Clone, PartialEq, Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetAttachment {
@@ -320,6 +325,7 @@ impl Tool {
                 thread: read.thread,
                 offset: read.offset,
                 limit: read.limit,
+                links: read.links,
             },
             Self::Attachment(GetAttachment { id }) => Op::AttachmentGet { id: id.into() },
             Self::Draft(draft) => draft.into_op()?,

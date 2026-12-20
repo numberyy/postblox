@@ -1,6 +1,6 @@
 //! Reading for agents: short rows, only visible accounts, and text in parts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{changes, is_visible, policy, reply, Daemon};
 use crate::db::{self, search::Query, sql_query};
 use crate::ipc::{Caller, RpcError, Topic};
+use crate::mail::links::{self, Link};
 use crate::mail::reply_extract::extract_reply;
 use crate::models::{
     Account, AccountId, Action, ApprovalState, Attachment, DraftId, Effect, FolderRole, Message,
@@ -76,7 +77,7 @@ struct SearchRow {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     starred: bool,
     #[serde(skip_serializing_if = "is_zero")]
-    attachments: i64,
+    attachments: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     new_sender: bool,
 }
@@ -105,6 +106,12 @@ struct MessageRow {
     unread: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<AttachmentRow>,
+    /// Links whose address is not in the text, when the agent asked for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    links: Vec<Link>,
+    /// Number of these links, when the agent did not ask.
+    #[serde(skip_serializing_if = "is_zero")]
+    links_not_shown: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     new_sender: bool,
 }
@@ -142,7 +149,7 @@ struct AttachmentRow {
     size: i64,
 }
 
-fn is_zero(number: &i64) -> bool {
+fn is_zero(number: &usize) -> bool {
     *number == 0
 }
 
@@ -169,8 +176,9 @@ impl Daemon {
                 thread,
                 offset,
                 limit,
+                links,
             } => {
-                self.read_for_agent(caller, ids, thread, offset, limit)
+                self.read_for_agent(caller, ids, thread, offset, limit, links)
                     .await
             }
             Op::AttachmentGet { id } => reply(self.attachment(caller, id).await?),
@@ -338,7 +346,7 @@ impl Daemon {
                     },
                     folder: hit.folder_name,
                     account: has_many.then(|| email.to_string()),
-                    attachments: hit.attachment_count,
+                    attachments: hit.attachment_count as usize,
                     new_sender: hit.is_new_sender,
                 }
             })
@@ -357,6 +365,7 @@ impl Daemon {
         with_thread: bool,
         offset: usize,
         limit: usize,
+        with_links: bool,
     ) -> Result<Value, RpcError> {
         if ids.is_empty() || ids.len() > MAX_MESSAGES {
             return Err(RpcError::bad_args(format!(
@@ -399,11 +408,21 @@ impl Daemon {
             let folder = db::folders::get(&self.pool, head.folder_id).await?;
             let new_sender = self.is_new_sender(&head).await?;
             let is_hidden = new_sender && self.agents.screen_new_senders;
-            let attachments = match is_hidden {
-                true => Vec::new(),
-                false => db::attachments::list_for_message(&self.pool, head.id).await?,
+            let (attachments, mut links) = match is_hidden {
+                true => (Vec::new(), Vec::new()),
+                false => (
+                    db::attachments::list_for_message(&self.pool, head.id).await?,
+                    self.links(head.id, message.text_body.as_deref()).await?,
+                ),
             };
             let text = visible(message.text_body, is_hidden);
+            let shown = links::in_text(&text);
+            let shown: HashSet<&str> = shown.iter().map(|link| link.url.as_str()).collect();
+            links.retain(|link| !shown.contains(link.url.as_str()));
+            let links_not_shown = match with_links {
+                true => 0,
+                false => std::mem::take(&mut links).len(),
+            };
             let own_text = repeats_the_thread
                 .then(|| extract_reply(&text))
                 .filter(|own| !own.is_empty() && own.len() < text.trim().len());
@@ -425,6 +444,8 @@ impl Daemon {
                 next_offset,
                 quotes_removed,
                 attachments: attachments.into_iter().map(attachment_row).collect(),
+                links,
+                links_not_shown,
                 new_sender,
             });
         }

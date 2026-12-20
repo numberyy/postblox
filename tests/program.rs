@@ -4,14 +4,21 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
-use postblox::db::{self, accounts::NewAccount};
-use postblox::models::{AccountId, AuthKind, TransportSecurity};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use postblox::attachments;
+use postblox::db::{self, accounts::NewAccount, folders::NewFolder, messages::NewMessage};
+use postblox::mail::{Disposition, ParsedAttachment};
+use postblox::models::{
+    AccountId, AddressList, AttachmentId, AuthKind, FolderRole, MessageFlags, TransportSecurity,
+};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
+use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 struct Home(TempDir);
@@ -264,6 +271,33 @@ fn test_mcp_marks_mail_as_untrusted_and_explains_errors() {
     assert_eq!(error["error"]["code"], "not_found");
 }
 
+#[tokio::test]
+async fn test_mcp_gives_a_picture_as_a_picture() {
+    let home = Home::new();
+    let account_id = add_account(&home).await;
+    let data = home.0.path().join("data");
+    let pool = db::connect(&data.join("postblox.db")).await.unwrap();
+    let file = add_picture(&pool, &data.join("attachments"), account_id).await;
+    pool.close().await;
+
+    let mut agent = Agent::new(&home);
+    let answer = agent.call("attachment", json!({"id": file}));
+    assert_eq!(answer["isError"], json!(false), "{answer}");
+    let [note, data, picture] = answer["content"].as_array().unwrap().as_slice() else {
+        panic!("expected a note, the data and the picture, found {answer}");
+    };
+    assert!(note["text"].as_str().unwrap().contains("pictures"));
+    let data = json_of(data["text"].as_str().unwrap().as_bytes());
+    assert_eq!(data["filename"], "red.png");
+    assert_eq!(
+        (&picture["type"], &picture["mimeType"]),
+        (&json!("image"), &json!("image/png"))
+    );
+    let bytes = STANDARD.decode(picture["data"].as_str().unwrap()).unwrap();
+    let picture = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((picture.width(), picture.height()), (40, 20));
+}
+
 #[test]
 fn test_mcp_ends_with_its_client() {
     let home = Home::new();
@@ -316,6 +350,11 @@ impl Terminal {
             let mut bytes = [0; 4096];
             // Linux reports an error when the program has closed the terminal.
             while let Ok(count @ 1..) = from_program.read(&mut bytes) {
+                // The program asks what the terminal can do. This one is
+                // there, and it can do nothing.
+                if bytes[..count].windows(4).any(|part| part == b"\x1b[5n") {
+                    from_program.write_all(b"\x1b[0n").unwrap();
+                }
                 if sender.send(bytes[..count].to_vec()).is_err() {
                     break;
                 }
@@ -379,6 +418,58 @@ async fn add_account(home: &Home) -> AccountId {
     let id = db::accounts::create(&pool, &account).await.unwrap().id;
     pool.close().await;
     id
+}
+
+/// Store a message with one picture, as if it had been downloaded.
+async fn add_picture(pool: &SqlitePool, files: &Path, account_id: AccountId) -> AttachmentId {
+    let folder = NewFolder {
+        account_id,
+        name: "INBOX".into(),
+        delimiter: "/".into(),
+        role: FolderRole::Inbox,
+        selectable: true,
+    };
+    let message = NewMessage {
+        account_id,
+        folder_id: db::folders::upsert(pool, &folder).await.unwrap(),
+        thread_id: None,
+        uid: 1,
+        message_id_header: None,
+        in_reply_to: None,
+        references_header: None,
+        from_addr: "ann@example.com".into(),
+        from_name: None,
+        to_addrs: ["me@example.com"].into(),
+        cc_addrs: AddressList::default(),
+        bcc_addrs: AddressList::default(),
+        reply_to: None,
+        subject: Some("A picture".into()),
+        snippet: None,
+        text_body: None,
+        html_body: None,
+        raw_size: 1,
+        flags: MessageFlags::default(),
+        internal_date: chrono::Utc::now(),
+        sent_at: None,
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let red = image::RgbImage::from_pixel(40, 20, image::Rgb([200, 30, 30]));
+    red.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let picture = ParsedAttachment {
+        filename: "red.png".into(),
+        content_type: "image/png".into(),
+        data: bytes.into_inner(),
+        disposition: Disposition::Attachment,
+        content_id: None,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let id = db::messages::create(&mut *tx, &message).await.unwrap();
+    attachments::store(&mut tx, files, id, &[picture])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let stored = db::attachments::list_for_message(pool, id).await.unwrap();
+    stored[0].id
 }
 
 #[tokio::test]

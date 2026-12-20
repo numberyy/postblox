@@ -134,6 +134,7 @@ fn watch(once: bool) -> anyhow::Result<()> {
                 thread: false,
                 offset: 0,
                 limit: WATCH_CHARS,
+                links: false,
             };
             print_json(&client.call::<Value>(&read).await?["items"][0])?;
             if once {

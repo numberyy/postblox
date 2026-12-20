@@ -1,6 +1,6 @@
 //! Requests of the person and of agents, against a mail server in memory.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use crate::config::AgentsConfig;
 use crate::db::{self, rules::NewRule, search::SearchHit};
 use crate::imap::fake::FakeServer;
 use crate::ipc::{Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
-use crate::mail::{parser::parse, ReplyKind};
+use crate::mail::{links::Link, parser::parse, ReplyKind};
 use crate::models::{
     Account, Action, Approval, ApprovalState, DraftId, Effect, MessageFlags, MessageId, SendState,
     SenderState, SyncStatus, TransportSecurity,
@@ -680,7 +680,7 @@ async fn test_agent_send_waits_for_the_person_and_runs_once() {
         (ME, vec!["new@example.com".to_string()])
     );
     assert!(!text.contains('\u{1b}'));
-    assert_eq!(links, ["https://evil.example/x"]);
+    assert_eq!(links, ["https://evil.example/x[31m"]);
     assert_eq!(
         warnings,
         [
@@ -897,6 +897,7 @@ async fn test_denied_reading_hides_the_account() {
         thread: false,
         offset: 0,
         limit: 10,
+        links: false,
     };
     for op in [
         read,
@@ -1002,6 +1003,53 @@ async fn test_attachments_travel_from_mail_and_disk_into_a_draft() {
     let _: Value = lab.owner(send(draft.draft.id)).await.unwrap();
     let sent = parse(&lab.smtp.sent.lock().unwrap()[0].mime).unwrap();
     assert_eq!(sent.attachments[0].data, b"content");
+}
+
+#[tokio::test]
+async fn test_all_files_are_saved_under_free_names_with_the_pictures_of_the_text_last() {
+    let header = "Content-Type: multipart/mixed; boundary=b\r\n";
+    let part = |head: &str, content: &str| format!("--b\r\n{head}\r\n\r\n{content}\r\n");
+    let file = |content: &str| {
+        let head = "Content-Type: text/plain\r\n\
+                    Content-Disposition: attachment; filename=../a.txt";
+        part(head, content)
+    };
+    let body = [
+        part("Content-Type: text/html", "<img src=\"cid:logo\">"),
+        part(
+            "Content-Type: image/png; name=logo.png\r\nContent-ID: <logo>",
+            "x",
+        ),
+        file("first"),
+        file("second"),
+        "--b--".into(),
+    ];
+    let lab = Lab::new(&[mail("one", header, &body.concat())]).await;
+    let id = lab.id("one").await;
+    let view: MessageView = lab.owner(Op::MessageGet { id }).await.unwrap();
+    let names = view.attachments.iter().map(|file| file.filename.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["a.txt", "a.txt", "logo.png"]);
+
+    let directory = lab.files.path().join("saved");
+    let save = |directory: &Path| Op::AttachmentExportAll {
+        message_id: id,
+        directory: directory.into(),
+    };
+    for bad in [directory.as_path(), Path::new("relative")] {
+        let refused = lab.owner::<Value>(save(bad)).await;
+        assert_eq!(code(refused), ErrorCode::BadArgs);
+    }
+    assert_eq!(code(lab.agent(save(&directory)).await), ErrorCode::Denied);
+    std::fs::create_dir(&directory).unwrap();
+    for names in [
+        ["logo.png", "a.txt", "a (2).txt"],
+        ["logo (2).png", "a (3).txt", "a (4).txt"],
+    ] {
+        let saved: Vec<PathBuf> = lab.owner(save(&directory)).await.unwrap();
+        assert_eq!(saved, names.map(|name| directory.join(name)));
+    }
+    let content = std::fs::read_to_string(directory.join("a (4).txt")).unwrap();
+    assert_eq!(content, "second");
 }
 
 #[tokio::test]
@@ -1138,6 +1186,7 @@ async fn test_agent_reads_in_parts_and_without_repeated_quotes() {
         thread,
         offset,
         limit,
+        links: false,
     };
     let (one, two) = (lab.id("one").await, lab.id("two").await);
     let answer = lab.agent(read(one, false, 2, 3)).await.unwrap();
@@ -1155,6 +1204,41 @@ async fn test_agent_reads_in_parts_and_without_repeated_quotes() {
     assert_eq!(items[1]["text"], "new text");
     assert_eq!(items[1]["quotes_removed"], true);
     assert_eq!(items[0]["from"], "Ann <ann@example.com>");
+}
+
+#[tokio::test]
+async fn test_links_of_html_mail_reach_the_person_and_the_agent() {
+    let html = "Content-Type: text/html\r\n";
+    let body = "<p>Please <a href=\"https://a.example/ok?t=1\">confirm</a>.</p>\
+                <a style=\"display:none\" href=\"https://hidden.example/\">x</a>\
+                <p>See https://b.example/</p>";
+    let lab = Lab::new(&[mail("one", html, body), mail("two", "", "no links")]).await;
+    let (one, two) = (lab.id("one").await, lab.id("two").await);
+    let read = |links| Op::MailRead {
+        ids: vec![one, two],
+        thread: false,
+        offset: 0,
+        limit: 1000,
+        links,
+    };
+    let answer = lab.agent(read(false)).await.unwrap();
+    assert_eq!(answer["items"][0]["links_not_shown"], 1);
+    assert!(answer["items"][0].get("links").is_none());
+    assert!(answer["items"][1].get("links_not_shown").is_none());
+    let answer = lab.agent(read(true)).await.unwrap();
+    assert_eq!(
+        answer["items"][0]["links"],
+        json!([{"text": "confirm", "url": "https://a.example/ok?t=1"}])
+    );
+    assert!(answer["items"][0].get("links_not_shown").is_none());
+
+    let links: Vec<Link> = lab.owner(Op::MessageLinks { id: one }).await.unwrap();
+    let urls: Vec<&str> = links.iter().map(|link| link.url.as_str()).collect();
+    assert_eq!(urls, ["https://a.example/ok?t=1", "https://b.example/"]);
+    let view: MessageView = lab.owner(Op::MessageGet { id: one }).await.unwrap();
+    assert_eq!(view.link_count, 2);
+    let links: Vec<Link> = lab.owner(Op::MessageLinks { id: two }).await.unwrap();
+    assert!(links.is_empty());
 }
 
 #[tokio::test]
@@ -1198,6 +1282,7 @@ async fn test_screened_sender_is_hidden_from_agents_until_accepted() {
         thread: false,
         offset: 0,
         limit: 1000,
+        links: false,
     };
     let search = || Op::MailSearch {
         query: String::new(),
@@ -1396,6 +1481,7 @@ async fn test_agent_reads_the_newest_part_of_a_long_conversation() {
             thread: true,
             offset: 0,
             limit: 100,
+            links: false,
         };
         let answer = lab.agent(read).await.unwrap();
         assert_eq!(answer["messages_left_out"], 10);
