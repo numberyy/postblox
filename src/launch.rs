@@ -1,7 +1,9 @@
 //! Connects to the daemon, and starts it when it does not run.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -122,12 +124,21 @@ fn start(log: &Path) -> std::io::Result<Child> {
         .append(true)
         .mode(0o600)
         .open(log)?;
-    Command::new(std::env::current_exe()?)
+    Command::new(in_place(std::env::current_exe()?))
         .args(["daemon", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
+}
+
+/// The file that is now at the place of this program. Linux marks the path
+/// when an update replaced the file of a program that runs.
+fn in_place(program: PathBuf) -> PathBuf {
+    match program.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) => OsStr::from_bytes(path).into(),
+        None => program,
+    }
 }
 
 #[cfg(test)]

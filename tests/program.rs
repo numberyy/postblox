@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -28,7 +29,11 @@ impl Home {
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_postblox"));
+        self.command_of(env!("CARGO_BIN_EXE_postblox").as_ref(), arguments)
+    }
+
+    fn command_of(&self, program: &Path, arguments: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(arguments)
             .env("POSTBLOX_SOCKET", self.0.path().join("run/postblox.sock"))
@@ -185,8 +190,11 @@ struct Agent {
 
 impl Agent {
     fn new(home: &Home) -> Self {
-        let mut child = home
-            .command(&["mcp"])
+        Self::start(home.command(&["mcp"]))
+    }
+
+    fn start(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -242,6 +250,26 @@ fn test_mcp_server_starts_the_daemon_and_survives_its_restart() {
     home.run(&["stop"]);
     // The first call after the stop can fail, because nobody knows whether
     // the old daemon still ran it. The next one uses a new daemon.
+    agent.call("accounts", json!({}));
+    let accounts = agent.call("accounts", json!({}));
+    assert_eq!(accounts["isError"], json!(false), "{accounts}");
+}
+
+#[test]
+fn test_mcp_server_starts_the_daemon_after_an_update_of_the_program() {
+    let home = Home::new();
+    let (program, update) = (home.0.path().join("postblox"), home.0.path().join("update"));
+    // Another process writes the files: a file that this one has open for
+    // writing can be open in a child of another test, and then it cannot run.
+    for copy in [&program, &update] {
+        let mut command = Command::new("cp");
+        command.arg(env!("CARGO_BIN_EXE_postblox")).arg(copy);
+        assert!(command.status().unwrap().success());
+    }
+    let mut agent = Agent::start(home.command_of(&program, &["mcp"]));
+    agent.call("accounts", json!({}));
+    home.run(&["stop"]);
+    std::fs::rename(&update, &program).unwrap();
     agent.call("accounts", json!({}));
     let accounts = agent.call("accounts", json!({}));
     assert_eq!(accounts["isError"], json!(false), "{accounts}");
