@@ -25,13 +25,80 @@ pub fn to_text(html: &str) -> String {
     mail_parser::html_to_text(&remove_hidden(html))
 }
 
+/// A link that the reader sees. Its address is as the sender wrote it.
+pub(crate) struct Anchor {
+    pub(crate) address: String,
+    pub(crate) text: String,
+}
+
+/// The links of a message, and its text without them.
+pub(crate) fn split_links(html: &str) -> (Vec<Anchor>, String) {
+    let html = remove_hidden(html);
+    let mut anchors = Vec::new();
+    let mut rest = String::new();
+    // Address, start of the content, and the text of a picture in it.
+    let mut open: Option<(&str, usize, &str)> = None;
+    let mut end_of_link = 0;
+    let mut close = |(address, start, picture): (&str, usize, &str), end: usize| {
+        let text = mail_parser::html_to_text(&html[start..end]);
+        anchors.push(Anchor {
+            address: attribute_text(address),
+            text: match text.trim() {
+                "" => attribute_text(picture),
+                _ => text,
+            },
+        });
+    };
+    let mut at = 0;
+    while let Some(tag) = next_tag(&html, at) {
+        at = tag.end;
+        match &mut open {
+            Some((_, _, picture)) if tag.is("img") => *picture = tag.attributes.alt,
+            _ => {}
+        }
+        if !tag.is("a") {
+            continue;
+        }
+        match open.take() {
+            Some(link) => close(link, tag.start),
+            None => rest.push_str(&html[end_of_link..tag.start]),
+        }
+        // Words on both sides of a link are not one word.
+        rest.push(' ');
+        end_of_link = tag.end;
+        if !tag.is_close && !tag.attributes.href.is_empty() {
+            open = Some((tag.attributes.href, tag.end, ""));
+        }
+    }
+    match open {
+        Some(link) => close(link, html.len()),
+        None => rest.push_str(&html[end_of_link..]),
+    }
+    (anchors, mail_parser::html_to_text(&rest))
+}
+
+/// The value of an attribute with its entities decoded. A browser ignores
+/// line ends and tabs in an address.
+fn attribute_text(value: &str) -> String {
+    let value = value.replace(['\n', '\r', '\t'], "");
+    mail_parser::html_to_text(&value.replace('<', "&lt;"))
+}
+
 /// A tag, or a comment, which has no name.
 struct Tag<'a> {
     name: &'a str,
     is_close: bool,
-    is_hidden: bool,
+    attributes: Attributes<'a>,
     start: usize,
     end: usize,
+}
+
+/// The attributes that change what a reader sees.
+#[derive(Default)]
+struct Attributes<'a> {
+    is_hidden: bool,
+    href: &'a str,
+    alt: &'a str,
 }
 
 impl Tag<'_> {
@@ -46,7 +113,7 @@ fn remove_hidden(html: &str) -> Cow<'_, str> {
     let mut at = 0;
     while let Some(tag) = next_tag(html, at) {
         at = tag.end;
-        if !tag.is_hidden {
+        if tag.is_close || !tag.attributes.is_hidden {
             continue;
         }
         out.push_str(&html[copied_to..tag.start]);
@@ -101,7 +168,7 @@ fn next_tag(html: &str, mut at: usize) -> Option<Tag<'_>> {
             return Some(Tag {
                 name: "",
                 is_close: true,
-                is_hidden: false,
+                attributes: Attributes::default(),
                 start,
                 end,
             });
@@ -111,7 +178,7 @@ fn next_tag(html: &str, mut at: usize) -> Option<Tag<'_>> {
             .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
             .unwrap_or(name.len());
         let name = &name[..length];
-        let (is_hidden, mut end) =
+        let (attributes, mut end) =
             read_attributes(html, start + 1 + usize::from(is_close) + length);
         if !is_close && TEXT_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
             end = text_end(html, end, name);
@@ -119,7 +186,7 @@ fn next_tag(html: &str, mut at: usize) -> Option<Tag<'_>> {
         return Some(Tag {
             name,
             is_close,
-            is_hidden: is_hidden && !is_close,
+            attributes,
             start,
             end,
         });
@@ -153,19 +220,18 @@ fn text_end(html: &str, mut at: usize, name: &str) -> usize {
     html.len()
 }
 
-/// Read attributes to the end of the tag. Returns whether one of them hides
-/// the element, and where the tag ends.
-fn read_attributes(html: &str, mut at: usize) -> (bool, usize) {
+/// Read attributes to the end of the tag. Returns also where the tag ends.
+fn read_attributes(html: &str, mut at: usize) -> (Attributes<'_>, usize) {
     let after_spaces = |at: usize| html.len() - html[at..].trim_ascii_start().len();
-    let mut is_hidden = false;
+    let mut attributes = Attributes::default();
     loop {
         at = after_spaces(at);
         let rest = &html[at..];
         let Some(first) = rest.chars().next() else {
-            return (is_hidden, at);
+            return (attributes, at);
         };
         match first {
-            '>' => return (is_hidden, at + 1),
+            '>' => return (attributes, at + 1),
             '/' => {
                 at += 1;
                 continue;
@@ -195,8 +261,14 @@ fn read_attributes(html: &str, mut at: usize) -> (bool, usize) {
                 at += length;
             }
         }
-        is_hidden |= name.eq_ignore_ascii_case("hidden")
-            || (name.eq_ignore_ascii_case("style") && style_hides(value));
+        let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
+        attributes.is_hidden |= is("hidden") || (is("style") && style_hides(value));
+        // The first of two attributes with one name counts.
+        for (wanted, known) in [("href", &mut attributes.href), ("alt", &mut attributes.alt)] {
+            if known.is_empty() && is(wanted) {
+                *known = value;
+            }
+        }
     }
 }
 

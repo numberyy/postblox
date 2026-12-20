@@ -43,9 +43,9 @@ used. You get an answer within 7 days. Only the newest version gets corrections.
 - **Some hidden text stays.** postblox does not draw HTML. It does not find text
   that a style sheet, a color or a position hides, so an agent can see text that
   a browser does not show.
-- **An agent can be fooled.** Text in a mail can still convince a model to write
-  a bad draft. Read the approval before you press `y`: it shows the links and
-  warns about new recipients.
+- **An agent can be fooled.** Text in a mail, or in a picture that came with it,
+  can still convince a model to write a bad draft. Read the approval before you
+  press `y`: it shows the links and warns about new recipients.
 - **The local copy is not encrypted.** Use disk encryption.
 
 Problems in mail servers, and problems that need a computer that is already

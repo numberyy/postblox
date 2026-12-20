@@ -2,6 +2,7 @@
 //!
 //! - [`parser`] — the bytes of a message in, [`ParsedEmail`] out.
 //! - [`html`] — the text that a reader of HTML mail sees.
+//! - [`links`] — the links of a message, with their addresses.
 //! - [`text`] — removes characters that a reader can not see.
 //! - [`reply`] — starts a reply or a forward.
 //! - [`reply_extract`] — the new text of a reply, without quotes.
@@ -15,6 +16,7 @@
 
 pub mod builder;
 pub mod html;
+pub mod links;
 pub mod parser;
 pub mod reply;
 pub mod reply_extract;

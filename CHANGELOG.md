@@ -22,6 +22,12 @@ release.
 - Changes of mail go to the server: read, star, archive, move, trash, delete.
 - One inbox for all accounts, undo, reply to everybody, forward, filters in the
   search, files from mail and from disk.
+- Links: `l` opens a link of a message after you see its full address, with a
+  warning when the words name another site. `postblox read --links` for agents.
+- Pictures: the page of a file shows them in the terminal, and agents get them
+  over MCP.
+- Files: go to the next one, save all of them, drop files into the composer, and
+  remove one of them.
 - `postblox watch`, `postblox doctor`, `postblox stop`.
 - `just test-mail-server`: tests against Dovecot and a small SMTP server.
 
@@ -48,7 +54,8 @@ release.
 - A search result could open another message, and the reply went to its sender.
 - Control characters in a mail reached the terminal.
 - Mail that arrived during a download was late or lost.
-- HTML mail lost the space between words, and hidden text reached agents.
+- HTML mail lost the space between words and the addresses of links, and hidden
+  text reached agents.
 - Text below a picture, forwarded messages, invitations and the details of a
   bounce were lost.
 

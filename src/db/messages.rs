@@ -161,6 +161,19 @@ pub async fn get(pool: &SqlitePool, id: MessageId) -> Result<Option<Message>, Db
     Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
+/// The HTML of a message, if it has one.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the query fails.
+pub async fn html(pool: &SqlitePool, id: MessageId) -> Result<Option<String>, DbError> {
+    let html = sqlx::query_scalar("SELECT html_body FROM messages WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(html.flatten())
+}
+
 /// The messages of `ids` that exist, in no particular order.
 ///
 /// # Errors

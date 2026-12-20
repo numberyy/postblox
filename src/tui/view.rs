@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use serde::Deserialize;
 
-use super::app::{App, FileView, Overlay, Page, Picker, Prompt};
+use super::app::{App, FileLook, FileView, Overlay, Page, Picker, Prompt};
 use super::commands::{self, Place, TABLE};
 use super::composer::{Composer, Field};
 use super::mail_list::{has_flag, Conversation, Source, State, FLAGGED, SEEN};
@@ -16,7 +16,7 @@ use super::rows::Rows;
 use super::rules;
 use super::text::{self, cut, fit, width, wrap};
 use super::theme::Theme;
-use crate::models::{Approval, ApprovalState, AuditEntry, FolderRole};
+use crate::models::{Approval, ApprovalState, AttachmentDisposition, AuditEntry, FolderRole};
 use crate::ops::{DraftView, MessageView, Preview};
 
 /// Text without an account.
@@ -32,6 +32,9 @@ const WIDE_COLUMNS: u16 = 150;
 const LIST_COLUMNS: u16 = 56;
 
 const FIELD_COLUMNS: u16 = 10;
+
+/// Files that the head of a message names.
+const FILES_IN_HEAD: usize = 5;
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let theme = app.theme.theme();
@@ -421,13 +424,28 @@ fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<
     {
         add("Reply", head.reply_to.as_deref().unwrap_or_default());
     }
-    if !view.attachments.is_empty() {
-        let files: Vec<String> = view
-            .attachments
-            .iter()
-            .map(|file| format!("{} ({})", file.filename, size(file.size_bytes)))
-            .collect();
-        add("Files", &format!("{}  (see them: o)", files.join(", ")));
+    let files = &view.attachments;
+    for (index, file) in files.iter().take(FILES_IN_HEAD).enumerate() {
+        let place = match file.disposition {
+            AttachmentDisposition::Inline => ", in the text",
+            AttachmentDisposition::Attachment => "",
+        };
+        let keys = if files.len() == 1 { "  see it: o" } else { "" };
+        add(
+            if index == 0 { "Files" } else { "" },
+            &format!("{} ({}{place}){keys}", file.filename, size(file.size_bytes)),
+        );
+    }
+    if files.len() > 1 {
+        let more = match files.len().saturating_sub(FILES_IN_HEAD) {
+            0 => String::new(),
+            more => format!("and {more} more  "),
+        };
+        add("", &format!("{more}see them: o  save all: S"));
+    }
+    match view.link_count {
+        0 => {}
+        number => add("Links", &format!("{number}  open: l")),
     }
     if view.is_new_sender {
         add(
@@ -708,13 +726,18 @@ fn approval_lines(approval: &Approval, columns: usize, theme: &Theme) -> Vec<Lin
 }
 
 fn draw_file(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
-    let Some(FileView { view, scroll }) = &mut app.file else {
+    let place = match app.file_place() {
+        Some((index, count)) if count > 1 => format!("{} of {count}  ", index + 1),
+        _ => String::new(),
+    };
+    let is_covered = app.overlay.is_some();
+    let Some(FileView { view, look, scroll }) = &mut app.file else {
         return;
     };
     let file = &view.attachment;
     let (head, body) = split_top(area, 2);
     let title = format!(
-        " {}  {}  {}",
+        " {place}{}  {}  {}",
         file.filename,
         size(file.size_bytes),
         file.content_type
@@ -722,9 +745,22 @@ fn draw_file(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
     let title = cut(&title, head.width as usize);
     frame.render_widget(Paragraph::new(title).style(theme.heading()), head);
     app.height = body.height as usize;
-    let Some(text) = &view.text else {
-        let text = "This file is not text. Open it with another program (o), or save a copy (s).";
-        return draw_empty(frame, body, text, theme);
+    let text = match look {
+        FileLook::Text(text) => &*text,
+        FileLook::Loading => return draw_empty(frame, body, "Loading ...", theme),
+        // Some terminals draw a picture over everything.
+        FileLook::Picture(_) if is_covered => return,
+        FileLook::Picture(picture) => {
+            let (_, body) = split_left(body, 1);
+            if let Err(error) = picture.draw(frame, body) {
+                *look = FileLook::Nothing(format!("There is no picture to show: {error}."));
+            }
+            return;
+        }
+        FileLook::Nothing(reason) => {
+            let text = format!("{reason} Open it with another program (o), or save a copy (s).");
+            return draw_empty(frame, body, &text, theme);
+        }
     };
     let rows = wrap(text, (body.width as usize).saturating_sub(2));
     let note = " (This is the first part of the file.)";
@@ -914,7 +950,8 @@ fn draw_picker(frame: &mut Frame<'_>, area: Rect, picker: &Picker, theme: &Theme
         items: picker.shown(),
         cursor: picker.cursor,
     };
-    let height = (picker.len() as u16 + 1).min(area.height.saturating_sub(2));
+    let height = picker.len().min(area.height as usize) as u16 + 1;
+    let height = height.min(area.height.saturating_sub(2));
     let inner = draw_box(frame, area, picker.title, 70, height, theme);
     let (top, list) = split_top(inner, 1);
     let filter = picker.filter.text();

@@ -43,6 +43,7 @@ pub mod net;
 pub mod oauth;
 pub mod ops;
 pub mod paths;
+pub mod picture;
 pub mod providers;
 pub mod secrets;
 pub mod smtp;

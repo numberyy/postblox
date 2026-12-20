@@ -16,6 +16,7 @@ use crate::db::{self, approvals::NewApproval, audit::NewAuditEntry, DbError};
 use crate::guard::guard;
 use crate::ipc::{Caller, ErrorCode, RpcError, Topic};
 use crate::mail::builder::{self, MimeAttachment, OutgoingMessage};
+use crate::mail::links::{self, Link};
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Draft, Effect, Folder, FolderId,
     FolderRole, MessageId, MessageSummary, SendState,
@@ -676,7 +677,7 @@ fn send_preview(account: &Account, view: &DraftView, reason: Option<String>) -> 
             text.chars().count()
         ));
     }
-    let mut links = links(text);
+    let mut links = links::in_text(text);
     if links.len() > PREVIEW_LINKS {
         warnings.push(format!(
             "the text has {} web addresses; you see the first {PREVIEW_LINKS}",
@@ -684,6 +685,7 @@ fn send_preview(account: &Account, view: &DraftView, reason: Option<String>) -> 
         ));
         links.truncate(PREVIEW_LINKS);
     }
+    let short = |link: Link| link.url.chars().take(LINK_CHARS).collect();
     Preview::Send {
         from: account.email.clone(),
         to: draft.to_addrs.to_vec(),
@@ -691,7 +693,7 @@ fn send_preview(account: &Account, view: &DraftView, reason: Option<String>) -> 
         bcc: draft.bcc_addrs.to_vec(),
         subject: draft.subject.clone().unwrap_or_default(),
         text: shown,
-        links,
+        links: links.into_iter().map(short).collect(),
         attachments: view
             .attachments
             .iter()
@@ -701,44 +703,5 @@ fn send_preview(account: &Account, view: &DraftView, reason: Option<String>) -> 
             })
             .collect(),
         warnings,
-    }
-}
-
-/// The web addresses in a text, each once.
-fn links(text: &str) -> Vec<String> {
-    let mut links: Vec<String> = Vec::new();
-    for word in text.split(|c: char| c.is_whitespace() || "<>\"'`()[]{}".contains(c)) {
-        let start = ["https://", "http://", "www."]
-            .iter()
-            .filter_map(|scheme| word.to_ascii_lowercase().find(scheme))
-            .min();
-        let Some(start) = start else { continue };
-        let link = word[start..].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        let link: String = link.chars().take(LINK_CHARS).collect();
-        if !links.contains(&link) {
-            links.push(link);
-        }
-    }
-    links
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_links_finds_each_web_address_once() {
-        let text = "See https://a.example/x?y=1, (http://b.example) <HTTPS://c.example/>.\n\
-                    https://a.example/x?y=1 and www.d.example! no.link";
-        assert_eq!(
-            links(text),
-            [
-                "https://a.example/x?y=1",
-                "http://b.example",
-                "HTTPS://c.example/",
-                "www.d.example"
-            ]
-        );
-        assert!(links("").is_empty());
     }
 }

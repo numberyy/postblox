@@ -17,8 +17,9 @@ your coding agent, as MCP tools and as a command line with JSON output.
   codex` or `deny read in private@example.com`. A daily limit holds for mail
   that agents send without a question.
 - **A complete mail program.** All accounts in one inbox, search, conversations,
-  a composer, files, undo. Changes go to the server. New mail in the inbox is
-  here in about a second, and changes in other folders in five minutes or less.
+  a composer, links, pictures and files, undo. Changes go to the server. New mail
+  in the inbox is here in about a second, and changes in other folders in five
+  minutes or less.
 - **Local.** One program and one SQLite file. No account with us, no server of
   ours, no tracking.
 
@@ -68,9 +69,21 @@ see, and `:` to find a command by its name.
 | `r` `R` `f` `c` | reply, reply to everybody, forward, write |
 | `e` `d` `m` `!` | archive, trash, move, spam |
 | `x` `z` | select more than one, undo |
+| `l` | open a link: you see the full address first |
+| `o` `S` | see the files of a message, save all of them |
 | `/` | search: `from:ann is:unread after:7d "exact words" -without` |
 | `g` | go to a folder, the drafts, new senders, rules, or the activity of agents |
 | `A` | go to the requests of agents |
+
+![A picture that came with a message](assets/picture.png)
+
+The page of a file shows text and pictures (PNG, JPEG, GIF and WebP), and `n` and
+`p` go to the next and the previous file. kitty, Ghostty, iTerm2, WezTerm and
+terminals with Sixel show the real picture. Other terminals, and tmux, show it
+with colored blocks. Pictures on the internet are never loaded, because they tell
+the sender that you read the mail.
+
+To attach files, press `ctrl-a` in the composer, or drop them on the terminal.
 
 ## For agents
 
@@ -91,11 +104,15 @@ JSON, and they follow the same rules:
 ```sh
 postblox search 'from:ann is:unread'
 postblox read MESSAGE_ID --thread
+postblox read MESSAGE_ID --links                # where the links go
+postblox attachment ATTACHMENT_ID               # the path of the file, and its text
 postblox draft --reply-to MESSAGE_ID --text 'Friday is fine.'
 postblox send DRAFT_ID                          # {"status":"pending_approval",...}
 postblox approval APPROVAL_ID --wait-seconds 50 # what you decided
 postblox watch --once                           # waits for the next new message
 ```
+
+Over MCP, the agent also sees a picture as a picture.
 
 Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 not found, 4 not allowed,
 5 the mail server failed.

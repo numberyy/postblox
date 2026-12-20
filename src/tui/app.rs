@@ -3,7 +3,8 @@
 //! comes back to [`App::on_answer`].
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,12 +19,15 @@ use super::commands::{self, Command, Place};
 use super::composer::{AfterSave, Composer};
 use super::mail_list::{has_flag, mark, moves_back, Conversation, MailList, Request, Source};
 use super::mail_list::{FLAGGED, SEEN};
+use super::paths;
+use super::pictures::Picture;
 use super::rows::{moved, Rows};
 use super::rules;
 use super::text::{messages, some_of, Editor};
 use super::theme::ThemeName;
 use crate::db::senders::Sender;
 use crate::ipc::{Event, Topic};
+use crate::mail::links::Link;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Approval, ApprovalState, Attachment, AuditEntry, DraftId, FolderId,
@@ -45,6 +49,9 @@ const REFRESH_TIME: Duration = Duration::from_millis(700);
 
 /// Recipients and files that a question names.
 const NAMES_IN_QUESTION: usize = 5;
+
+/// Characters of an address that a question shows.
+const ADDRESS_IN_QUESTION: usize = 600;
 
 /// A request for the daemon.
 #[derive(Debug)]
@@ -94,6 +101,7 @@ pub(super) enum Opened {
     },
     Draft,
     File,
+    Links,
 }
 
 /// Data that is loaded as a whole.
@@ -201,7 +209,8 @@ pub(super) enum Confirmed {
     DeleteDraft(Option<DraftId>),
     DeleteRule(Uuid),
     BlockSender(String),
-    OpenFile(PathBuf),
+    /// Open a file or an address with another program.
+    OpenOutside(OsString),
     Quit,
 }
 
@@ -232,6 +241,9 @@ enum Choice {
         name: String,
     },
     File(Attachment),
+    Link(Link),
+    /// Remove this file from the message that the person writes.
+    RemoveFile(usize),
     Sender(AccountId),
 }
 
@@ -293,13 +305,35 @@ enum Purpose {
     Rule,
     Attach,
     SaveFile(Attachment),
+    SaveFiles(MessageId),
+}
+
+impl Purpose {
+    fn is_path(&self) -> bool {
+        match self {
+            Self::Attach | Self::SaveFile(_) | Self::SaveFiles(_) => true,
+            Self::Search | Self::Rule => false,
+        }
+    }
 }
 
 /// A file of a message.
 #[derive(Debug)]
 pub(super) struct FileView {
     pub(super) view: AttachmentView,
+    pub(super) look: FileLook,
     pub(super) scroll: usize,
+}
+
+/// What the page of a file shows.
+#[derive(Debug)]
+pub(super) enum FileLook {
+    /// Nobody knows yet whether it is a picture.
+    Loading,
+    Text(String),
+    Picture(Box<Picture>),
+    /// Why there is nothing to see.
+    Nothing(String),
 }
 
 /// A message in the bottom line.
@@ -317,8 +351,10 @@ pub(super) enum Errand {
     Bell,
     /// Edit the text of the composer in another program.
     Editor,
-    /// Open a file with the program of the system.
-    Open(PathBuf),
+    /// Open a file or an address with the program of the system.
+    Open(OsString),
+    /// Read the picture in this file for [`App::show_picture`].
+    ReadPicture(PathBuf),
 }
 
 /// The mail program.
@@ -481,7 +517,10 @@ impl App {
         if self.is_connected && !self.refreshed.is_some_and(is_early) {
             self.refresh();
         }
-        is_over
+        // Kitty before version 0.51 shows a new picture only at the next change.
+        let has_picture =
+            matches!(&self.file, Some(file) if matches!(file.look, FileLook::Picture(_)));
+        is_over || has_picture
     }
 
     /// Load what changed.
@@ -593,7 +632,13 @@ impl App {
                     self.say(format!("{text}{undo}"));
                 }
             }
-            Then::Exported(prompt) => self.say(format!("Saved: {}", prompt.editor.text())),
+            Then::Exported(prompt) => {
+                let place = prompt.editor.text();
+                self.say(match data.as_array() {
+                    Some(files) => format!("Saved {} files in {place}", files.len()),
+                    None => format!("Saved: {place}"),
+                });
+            }
             Then::Say { text, part } => {
                 self.stale.insert(part);
                 self.say(text);
@@ -682,11 +727,18 @@ impl App {
                 self.composer = Some(composer);
             }
             Opened::File => {
+                let mut view: AttachmentView = read(data)?;
                 self.file = Some(FileView {
-                    view: read(data)?,
+                    look: match view.text.take() {
+                        Some(text) => FileLook::Text(text),
+                        None => FileLook::Loading,
+                    },
+                    view,
                     scroll: 0,
                 });
+                self.read_picture();
             }
+            Opened::Links => self.pick_link(read(data)?),
         }
         Ok(())
     }
@@ -760,17 +812,32 @@ impl App {
     }
 
     pub(super) fn on_paste(&mut self, text: &str) {
+        let files = paths::pasted_files(text);
         match &mut self.overlay {
-            Some(Overlay::Prompt(prompt)) => prompt.editor.insert(text),
+            Some(Overlay::Prompt(prompt)) => match files.as_slice() {
+                [file] if prompt.purpose.is_path() => {
+                    prompt.editor = Editor::line(file.to_string_lossy());
+                }
+                _ => prompt.editor.insert(text),
+            },
             Some(Overlay::Picker(picker)) => {
                 picker.filter.insert(text);
                 picker.cursor = 0;
             }
             Some(_) => {}
             None => {
-                if let Some(composer) = self.editable() {
-                    composer.paste(text);
+                let Some(composer) = self.editable() else {
+                    return;
+                };
+                if files.is_empty() {
+                    return composer.paste(text);
                 }
+                let before = composer.files.len();
+                files.into_iter().for_each(|file| composer.attach(file));
+                let names = composer.files[before..].iter().map(|f| f.name.clone());
+                let names: Vec<String> = names.collect();
+                let names = some_of(&names, NAMES_IN_QUESTION);
+                self.say(format!("Attached: {names}. Remove: ctrl-r"));
             }
         }
     }
@@ -809,8 +876,8 @@ impl App {
                         false
                     }
                 },
-                KeyCode::Tab if matches!(prompt.purpose, Purpose::Attach) => {
-                    prompt.editor = Editor::line(complete_path(prompt.editor.text()));
+                KeyCode::Tab if prompt.purpose.is_path() => {
+                    prompt.editor = Editor::line(paths::complete(prompt.editor.text()));
                     false
                 }
                 _ => {
@@ -918,6 +985,10 @@ impl App {
                 }
             }
             Command::Files => self.pick_file(),
+            Command::NextFile => self.open_file_beside(true),
+            Command::PreviousFile => self.open_file_beside(false),
+            Command::SaveAllFiles => self.ask_save_all(),
+            Command::Links => self.load_links(),
             Command::Approve => self.decide(true),
             Command::Deny => self.decide(false),
             Command::RuleForApproval => self.rule_for_approval(),
@@ -965,11 +1036,7 @@ impl App {
                     }));
                 }
             }
-            Command::RemoveFile => {
-                if let Some(composer) = self.editable() {
-                    composer.files.pop();
-                }
-            }
+            Command::RemoveFile => self.remove_file(),
             Command::ChangeSender => self.pick_sender(),
             Command::ExternalEditor => {
                 if self.editable().is_some() {
@@ -1094,10 +1161,110 @@ impl App {
         }
     }
 
-    fn pick_file(&mut self) {
+    /// The files of the message that the person reads.
+    fn files(&self) -> &[Attachment] {
+        let reader = self.reader.as_ref();
+        reader.map_or(&[], |reader| &reader.messages[reader.focus].attachments)
+    }
+
+    /// Which of the files is open, and how many there are.
+    pub(super) fn file_place(&self) -> Option<(usize, usize)> {
+        let open = self.file.as_ref()?.view.attachment.id;
+        let files = self.files();
+        let index = files.iter().position(|file| file.id == open)?;
+        Some((index, files.len()))
+    }
+
+    fn open_file_beside(&mut self, is_next: bool) {
+        let beside = self.file_place().and_then(|(index, _)| {
+            let index = match is_next {
+                true => index + 1,
+                false => index.checked_sub(1)?,
+            };
+            Some(self.files().get(index)?.id)
+        });
+        match beside {
+            Some(id) => self.open_later(Op::AttachmentGet { id }, Opened::File),
+            None => self.say("There is no other file"),
+        }
+    }
+
+    /// Ask for the picture of the open file, also again when the terminal
+    /// lost it.
+    pub(super) fn read_picture(&mut self) {
+        let Some(file) = &self.file else { return };
+        if matches!(file.look, FileLook::Loading | FileLook::Picture(_)) {
+            let path = file.view.attachment.storage_path.clone().into();
+            self.errands.push(Errand::ReadPicture(path));
+        }
+    }
+
+    /// The file at `path` is read. It is `None` when it is not a picture.
+    pub(super) fn show_picture(&mut self, path: &Path, picture: Result<Option<Picture>, String>) {
+        let Some(file) = &mut self.file else { return };
+        if Path::new(&file.view.attachment.storage_path) == path {
+            file.look = match picture {
+                Ok(Some(picture)) => FileLook::Picture(picture.into()),
+                Ok(None) => FileLook::Nothing("This file is not text and not a picture.".into()),
+                Err(error) => FileLook::Nothing(format!("There is no picture to show: {error}.")),
+            };
+        }
+    }
+
+    fn load_links(&mut self) {
         let Some(reader) = &self.reader else { return };
-        let items: Vec<Item> = reader.messages[reader.focus]
-            .attachments
+        let view = &reader.messages[reader.focus];
+        match view.link_count {
+            0 => self.say("This message has no links"),
+            _ => {
+                let id = view.message.head.id;
+                self.open_later(Op::MessageLinks { id }, Opened::Links);
+            }
+        }
+    }
+
+    fn pick_link(&mut self, links: Vec<Link>) {
+        let mut items: Vec<Item> = links
+            .into_iter()
+            .map(|link| Item {
+                text: match link.text.as_str() {
+                    "" => link.url.clone(),
+                    text => text.into(),
+                },
+                detail: super::text::cut(link.target(), 34),
+                choice: Choice::Link(link),
+            })
+            .collect();
+        match items.len() {
+            1 => self.choose(items.remove(0).choice),
+            _ => self.overlay = Some(Overlay::Picker(Picker::new("Links", items))),
+        }
+    }
+
+    /// A mail address is for this program, a web address for the browser.
+    fn open_link(&mut self, link: &Link) {
+        if let Some(address) = link.mail_address() {
+            self.compose();
+            if let Some(composer) = &mut self.composer {
+                composer.paste(address);
+            }
+            return;
+        }
+        let mut text = vec![
+            format!("Open {} in the browser?", link.target()),
+            super::text::cut(&link.url, ADDRESS_IN_QUESTION),
+        ];
+        if let Some(named) = &link.named_host {
+            text.push(format!(
+                "! The words of the link name another site: {named}"
+            ));
+        }
+        self.ask(text, Confirmed::OpenOutside(link.url.clone().into()));
+    }
+
+    fn pick_file(&mut self) {
+        let items: Vec<Item> = self
+            .files()
             .iter()
             .map(|file| Item {
                 text: file.filename.clone(),
@@ -1115,16 +1282,28 @@ impl App {
     fn ask_save(&mut self) {
         let Some(file) = &self.file else { return };
         let attachment = file.view.attachment.clone();
-        let path = match dirs::download_dir().or_else(dirs::home_dir) {
-            Some(directory) => directory.join(&attachment.filename),
-            None => PathBuf::from(&attachment.filename),
-        };
+        let path = downloads().join(&attachment.filename);
         self.overlay = Some(Overlay::Prompt(Prompt {
             title: "Save the file",
             help: "Path of the new file.",
             editor: Editor::line(path.to_string_lossy()),
             purpose: Purpose::SaveFile(attachment),
         }));
+    }
+
+    fn ask_save_all(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let view = &reader.messages[reader.focus];
+        let id = view.message.head.id;
+        self.overlay = match view.attachments.len() {
+            0 => return self.say("This message has no files"),
+            _ => Some(Overlay::Prompt(Prompt {
+                title: "Save all files of the message",
+                help: "Folder for the files. Nothing in it is replaced.",
+                editor: Editor::line(downloads().to_string_lossy()),
+                purpose: Purpose::SaveFiles(id),
+            })),
+        };
     }
 
     fn open_file(&mut self) {
@@ -1135,7 +1314,7 @@ impl App {
                 "Open only files that you expect from this sender.".into(),
             ];
             let path = attachment.storage_path.clone().into();
-            self.ask(text, Confirmed::OpenFile(path));
+            self.ask(text, Confirmed::OpenOutside(path));
         }
     }
 
@@ -1294,6 +1473,25 @@ impl App {
         };
         let what = Opened::Answer { account, source };
         self.open_later(Op::MessagePrepare { id, kind }, what);
+    }
+
+    fn remove_file(&mut self) {
+        let Some(composer) = self.editable() else {
+            return;
+        };
+        let files = composer.files.iter().enumerate();
+        let items: Vec<Item> = files
+            .map(|(index, file)| Item {
+                text: file.name.clone(),
+                detail: file.size.map(super::view::size).unwrap_or_default(),
+                choice: Choice::RemoveFile(index),
+            })
+            .collect();
+        match items.as_slice() {
+            [] => self.say("This message has no files"),
+            [item] => self.choose(item.choice.clone()),
+            _ => self.overlay = Some(Overlay::Picker(Picker::new("Remove a file", items))),
+        }
     }
 
     pub(super) fn save(&mut self, after: AfterSave) {
@@ -1679,6 +1877,12 @@ impl App {
             Choice::File(file) => {
                 self.open_later(Op::AttachmentGet { id: file.id }, Opened::File);
             }
+            Choice::Link(link) => self.open_link(&link),
+            Choice::RemoveFile(index) => {
+                if let Some(composer) = &mut self.composer {
+                    composer.files.remove(index);
+                }
+            }
             Choice::Sender(account) => {
                 if let Some(composer) = &mut self.composer {
                     composer.account = account;
@@ -1721,7 +1925,7 @@ impl App {
                 self.call(Op::RuleCreate { rule }, then);
             }
             Purpose::Attach => {
-                let path = full_path(text);
+                let path = paths::full(text);
                 if !path.is_file() {
                     return Err(format!("{} is not a file", path.display()));
                 }
@@ -1732,7 +1936,14 @@ impl App {
             Purpose::SaveFile(file) => {
                 let op = Op::AttachmentExport {
                     id: file.id,
-                    destination: full_path(text),
+                    destination: paths::full(text),
+                };
+                self.call(op, Then::Exported(prompt.clone()));
+            }
+            Purpose::SaveFiles(message_id) => {
+                let op = Op::AttachmentExportAll {
+                    message_id: *message_id,
+                    directory: paths::full(text),
                 };
                 self.call(op, Then::Exported(prompt.clone()));
             }
@@ -1774,7 +1985,7 @@ impl App {
             Confirmed::BlockSender(address) => {
                 self.decide_sender(address, SenderState::Blocked, "Blocked");
             }
-            Confirmed::OpenFile(path) => self.errands.push(Errand::Open(path)),
+            Confirmed::OpenOutside(what) => self.errands.push(Errand::Open(what)),
             Confirmed::Quit => self.has_quit = true,
         }
     }
@@ -1805,50 +2016,15 @@ pub(super) fn email(accounts: &[Account], id: AccountId) -> &str {
     account.map_or("?", |account| &account.email)
 }
 
+fn downloads() -> PathBuf {
+    let directory = dirs::download_dir().or_else(dirs::home_dir);
+    directory.unwrap_or_default()
+}
+
 fn read<T: DeserializeOwned>(data: Value) -> Result<T, serde_json::Error> {
     serde_json::from_value(data)
 }
 
 fn is_waiting(approval: &Approval) -> bool {
     approval.state == ApprovalState::Pending
-}
-
-/// A path as a person types it, with `~` for the home directory.
-fn full_path(text: &str) -> PathBuf {
-    let path = match (text.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => PathBuf::from(text),
-    };
-    std::path::absolute(&path).unwrap_or(path)
-}
-
-/// Add the letters that all matching files have in common.
-fn complete_path(text: &str) -> String {
-    let (directory, start) = match text.rfind('/') {
-        Some(at) => text.split_at(at + 1),
-        None => ("", text),
-    };
-    let Ok(entries) = std::fs::read_dir(full_path(directory)) else {
-        return text.into();
-    };
-    let names = entries.filter_map(|entry| {
-        let entry = entry.ok()?;
-        let mut name = entry.file_name().into_string().ok()?;
-        let is_hidden = name.starts_with('.') && !start.starts_with('.');
-        if is_hidden || !name.starts_with(start) {
-            return None;
-        }
-        if entry.path().is_dir() {
-            name.push('/');
-        }
-        Some(name)
-    });
-    let common = names.reduce(|a, b| {
-        let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
-        same.map(|(c, _)| c).collect()
-    });
-    match common {
-        Some(common) => format!("{directory}{common}"),
-        None => text.into(),
-    }
 }

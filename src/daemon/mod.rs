@@ -171,10 +171,18 @@ impl Daemon {
             Op::MessageGet { id } => reply(self.message_view(id).await?),
             Op::ThreadGet { id } => reply(self.thread(id).await?),
             Op::MessagePrepare { id, kind } => reply(self.prepare(id, kind).await?),
+            Op::MessageLinks { id } => {
+                let message = self.message(id).await?;
+                reply(self.links(id, message.text_body.as_deref()).await?)
+            }
             Op::AttachmentGet { id } => reply(self.attachment(caller, id).await?),
             Op::AttachmentExport { id, destination } => {
                 reply(self.export_attachment(id, &destination).await?)
             }
+            Op::AttachmentExportAll {
+                message_id,
+                directory,
+            } => reply(self.export_attachments(message_id, &directory).await?),
             Op::SenderList { state } => reply(db::senders::list(&self.pool, state).await?),
             Op::SenderDecide { address, state } => {
                 reply(self.decide_sender(&address, state).await?)

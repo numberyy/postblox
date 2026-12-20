@@ -115,6 +115,13 @@ pub enum Op {
         /// Reply or forward.
         kind: ReplyKind,
     },
+    /// List the links of a message. Answer:
+    /// [`Link`](crate::mail::links::Link) list.
+    #[serde(rename = "message.links")]
+    MessageLinks {
+        /// The message.
+        id: MessageId,
+    },
     /// Look at an attachment. Answer: [`AttachmentView`].
     #[serde(rename = "attachment.get")]
     AttachmentGet {
@@ -128,6 +135,16 @@ pub enum Op {
         id: AttachmentId,
         /// Absolute path of the new file.
         destination: std::path::PathBuf,
+    },
+
+    /// Copy all attachments of a message to a directory, under names that are
+    /// free there. Answer: the list of paths.
+    #[serde(rename = "attachment.export_all")]
+    AttachmentExportAll {
+        /// The message.
+        message_id: MessageId,
+        /// Absolute path of a directory.
+        directory: std::path::PathBuf,
     },
 
     /// List the addresses in a state of the screener. Answer:
@@ -263,6 +280,9 @@ pub enum Op {
         offset: usize,
         /// Most characters of text for each message.
         limit: usize,
+        /// Also give the links whose address the text does not show.
+        #[serde(default)]
+        links: bool,
     },
     /// Read how a request ended. Waits until it ends or the time passes.
     #[serde(rename = "approval.get")]
@@ -457,6 +477,8 @@ pub struct MessageView {
     pub is_cut: bool,
     /// Attached files.
     pub attachments: Vec<Attachment>,
+    /// Number of links, for [`Op::MessageLinks`].
+    pub link_count: usize,
     /// Whether the sender waits in the screener.
     pub is_new_sender: bool,
 }

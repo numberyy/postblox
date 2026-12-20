@@ -9,6 +9,8 @@ mod app;
 mod commands;
 mod composer;
 mod mail_list;
+mod paths;
+mod pictures;
 mod rows;
 mod rules;
 #[cfg(test)]
@@ -17,8 +19,9 @@ mod text;
 pub mod theme;
 mod view;
 
+use std::ffi::OsStr;
 use std::io::{stdout, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -31,6 +34,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use futures::StreamExt;
+use image::RgbImage;
 use ratatui::backend::CrosstermBackend;
 use ratatui::DefaultTerminal;
 use serde_json::Value;
@@ -41,10 +45,12 @@ use tokio::time::MissedTickBehavior;
 
 use self::app::{App, Call, Errand, Then};
 use self::composer::AfterSave;
+use self::pictures::Pictures;
 use crate::config::TuiConfig;
 use crate::ipc::{Client, Event, Topic};
 use crate::launch::{self, LaunchError};
 use crate::ops::Role;
+use crate::picture::{self, PictureError};
 
 /// Time between two looks at the clock.
 const TICK: Duration = Duration::from_millis(250);
@@ -86,6 +92,7 @@ pub async fn run(config: TuiConfig) -> Result<(), TuiError> {
         old_hook(panic);
     }));
     prepare()?;
+    program.pictures = Pictures::ask_terminal();
     let result = program.show().await;
     let saved = program.save_open_message().await;
     let restored = restore();
@@ -129,6 +136,12 @@ struct Program {
     app: App,
     connection: Option<Connection>,
     answers: JoinSet<(Then, Result<Value, String>)>,
+    pictures: Pictures,
+    /// The file that is read for [`Errand::ReadPicture`]. A picture can need
+    /// a lot of memory, so there is one at a time.
+    reading: JoinSet<(PathBuf, Result<Option<RgbImage>, PictureError>)>,
+    /// The file to read after that one.
+    wanted: Option<PathBuf>,
 }
 
 impl Program {
@@ -137,6 +150,9 @@ impl Program {
             app: App::new(theme, Instant::now()),
             connection,
             answers: JoinSet::new(),
+            pictures: Pictures::half_blocks(),
+            reading: JoinSet::new(),
+            wanted: None,
         }
     }
 
@@ -163,7 +179,8 @@ impl Program {
             for errand in std::mem::take(&mut self.app.errands) {
                 match errand {
                     Errand::Bell => stdout().write_all(b"\x07")?,
-                    Errand::Open(path) => self.open_file(&path),
+                    Errand::Open(what) => self.open_outside(&what),
+                    Errand::ReadPicture(path) => self.wanted = Some(path),
                     Errand::Editor => {
                         // Otherwise both programs read the keys.
                         drop(input);
@@ -175,6 +192,14 @@ impl Program {
                         // Ctrl-c in the editor was not for this program.
                         interrupt = signal(SignalKind::interrupt())?;
                     }
+                }
+            }
+            if self.reading.is_empty() {
+                if let Some(path) = self.wanted.take() {
+                    self.reading.spawn(async move {
+                        let picture = picture::load(path.clone()).await;
+                        (path, picture)
+                    });
                 }
             }
             if must_draw {
@@ -214,6 +239,13 @@ impl Program {
                 Some(Ok((then, answer))) = self.answers.join_next() => {
                     self.app.now = Instant::now();
                     self.app.on_answer(then, answer);
+                }
+                Some(Ok((path, picture))) = self.reading.join_next() => {
+                    let background = self.app.theme.theme().text.bg;
+                    let picture = picture
+                        .map(|found| found.map(|p| self.pictures.prepare(p, background)))
+                        .map_err(|error| error.to_string());
+                    self.app.show_picture(&path, picture);
                 }
                 Some(Ok(result)) = connecting.join_next() => match result {
                     Ok(found) => {
@@ -275,25 +307,26 @@ impl Program {
         }
     }
 
-    fn open_file(&mut self, path: &Path) {
+    /// Open a file or an address with the program of the system.
+    fn open_outside(&mut self, what: &OsStr) {
         let opener = if cfg!(target_os = "macos") {
             "open"
         } else {
             "xdg-open"
         };
         let started = tokio::process::Command::new(opener)
-            .arg(path)
+            .arg(what)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
         match started {
             Ok(mut program) => {
-                self.app.say("Opening the file in another program");
+                self.app.say("Opening it in another program");
                 self.answers.spawn(async move {
                     let result = match program.wait().await {
                         Ok(status) if status.success() => Ok(Value::Null),
-                        Ok(status) => Err(format!("{opener} could not open the file: {status}")),
+                        Ok(status) => Err(format!("{opener} could not open it: {status}")),
                         Err(error) => Err(format!("{opener}: {error}")),
                     };
                     (Then::Nothing, result)
@@ -320,8 +353,10 @@ impl Program {
         let edited = run_editor(file.path()).await;
         prepare()?;
         self.app.now = Instant::now();
-        // Events can be lost while nobody reads them.
+        // Events can be lost while nobody reads them, and pictures when the
+        // screen changes.
         self.app.reload_all();
+        self.app.read_picture();
         match (edited, &mut self.app.composer) {
             (Ok(text), Some(composer)) => composer.text = text::Editor::lines(text),
             (Ok(_), None) => {}

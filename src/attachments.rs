@@ -1,5 +1,6 @@
 //! The files of received messages: one directory per message below one root.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -16,6 +17,9 @@ const PREVIEW_LIMIT_BYTES: usize = 16 * 1024;
 
 /// Longest file name. File systems allow 255 bytes.
 const MAX_NAME_BYTES: usize = 200;
+
+/// Files with one name in a directory of the person.
+const MAX_COPIES: usize = 1000;
 
 /// Why a file could not be stored or found.
 #[derive(Debug, Error)]
@@ -93,7 +97,7 @@ pub async fn remove_for_messages(root: &Path, ids: &[MessageId]) {
     for id in ids {
         let directory = root.join(id.to_string());
         if let Err(error) = tokio::fs::remove_dir_all(&directory).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != ErrorKind::NotFound {
                 tracing::warn!(path = %directory.display(), %error, "could not delete attachments");
             }
         }
@@ -134,7 +138,7 @@ pub async fn read_text(attachment: &Attachment) -> std::io::Result<Option<TextPr
 ///
 /// # Errors
 ///
-/// Returns [`std::io::ErrorKind::AlreadyExists`] when the file exists, and
+/// Returns [`ErrorKind::AlreadyExists`] when the file exists, and
 /// any other error of reading or writing.
 pub async fn export(attachment: &Attachment, destination: &Path) -> std::io::Result<()> {
     let mut source = tokio::fs::File::open(&attachment.storage_path).await?;
@@ -152,6 +156,31 @@ pub async fn export(attachment: &Attachment, destination: &Path) -> std::io::Res
         return Err(error);
     }
     Ok(())
+}
+
+/// Copy an attachment to a directory, under its name or, when that is taken,
+/// with a number in it. Returns the new path.
+///
+/// # Errors
+///
+/// The same as [`export`], but only when many names are taken.
+pub async fn export_into(attachment: &Attachment, directory: &Path) -> std::io::Result<PathBuf> {
+    let name = file_name(&attachment.filename);
+    let (stem, ending) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name.as_str(), ""),
+    };
+    let mut path = directory.join(&name);
+    let mut number = 1;
+    loop {
+        match export(attachment, &path).await {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && number < MAX_COPIES => {
+                number += 1;
+                path = directory.join(format!("{stem} ({number}){ending}"));
+            }
+            result => return result.map(|()| path),
+        }
+    }
 }
 
 /// Directory that holds attachment files: `POSTBLOX_ATTACHMENTS` when set,

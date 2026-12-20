@@ -1,15 +1,16 @@
 //! Reading mail.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::Daemon;
 use crate::attachments::{self, AttachmentError, TextPreview};
 use crate::db::{self, search::SearchHit};
 use crate::ipc::{Caller, ErrorCode, RpcError};
+use crate::mail::links::{self, Link};
 use crate::mail::{prefill, Original, ReplyKind};
 use crate::models::{
-    Account, Attachment, AttachmentId, FolderId, Message, MessageId, MessageSummary, SenderState,
-    ThreadId,
+    Account, Attachment, AttachmentDisposition, AttachmentId, FolderId, Message, MessageId,
+    MessageSummary, SenderState, ThreadId,
 };
 use crate::ops::{AttachmentView, FolderView, MessageView, Prepared};
 use crate::sync::Command;
@@ -55,6 +56,16 @@ impl Daemon {
         self.view(message, MAX_TEXT_BYTES).await
     }
 
+    /// The links of a message with this text.
+    pub(super) async fn links(
+        &self,
+        id: MessageId,
+        text: Option<&str>,
+    ) -> Result<Vec<Link>, RpcError> {
+        let html = db::messages::html(&self.pool, id).await?;
+        Ok(links::of_message(html.as_deref(), text.unwrap_or_default()))
+    }
+
     pub(super) async fn thread(&self, id: ThreadId) -> Result<Vec<MessageView>, RpcError> {
         let messages = db::messages::list_by_thread(&self.pool, id).await?;
         let share = MAX_TEXT_BYTES / messages.len().max(1);
@@ -66,8 +77,13 @@ impl Daemon {
     }
 
     async fn view(&self, mut message: Message, limit: usize) -> Result<MessageView, RpcError> {
-        let attachments = db::attachments::list_for_message(&self.pool, message.head.id).await?;
+        let mut attachments =
+            db::attachments::list_for_message(&self.pool, message.head.id).await?;
+        // The pictures of a signature are not what a person looks for.
+        attachments.sort_by_key(|file| file.disposition == AttachmentDisposition::Inline);
         let is_new_sender = self.is_new_sender(&message.head).await?;
+        let links = self.links(message.head.id, message.text_body.as_deref());
+        let link_count = links.await?.len();
         let mut is_cut = false;
         if let Some(text) = &mut message.text_body {
             is_cut = text.len() > limit;
@@ -77,6 +93,7 @@ impl Daemon {
             message,
             is_cut,
             attachments,
+            link_count,
             is_new_sender,
         })
     }
@@ -190,6 +207,26 @@ impl Daemon {
         attachments::export(&attachment, destination)
             .await
             .map_err(|error| RpcError::bad_args(format!("{}: {error}", destination.display())))
+    }
+
+    pub(super) async fn export_attachments(
+        &self,
+        id: MessageId,
+        directory: &Path,
+    ) -> Result<Vec<PathBuf>, RpcError> {
+        if !directory.is_absolute() {
+            return Err(RpcError::bad_args("the directory must be a full path"));
+        }
+        let mut saved = Vec::new();
+        for file in db::attachments::list_for_message(&self.pool, id).await? {
+            let file = self.attachment_file(&Caller::Owner, file.id).await?;
+            let path = attachments::export_into(&file, directory).await;
+            saved.push(path.map_err(|error| {
+                let place = directory.join(&file.filename);
+                RpcError::bad_args(format!("{}: {error}", place.display()))
+            })?);
+        }
+        Ok(saved)
     }
 }
 
