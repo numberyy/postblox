@@ -28,6 +28,7 @@ use super::theme::ThemeName;
 use crate::db::senders::Sender;
 use crate::ipc::{Event, Topic};
 use crate::mail::links::Link;
+use crate::mail::unsubscribe::Unsubscribe;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Approval, ApprovalState, Attachment, AuditEntry, DraftId, FolderId,
@@ -72,6 +73,7 @@ pub(super) enum Then {
     },
     Saved,
     Sent,
+    Unsubscribed,
     /// The person stopped this message.
     Stopped(DraftId),
     /// Mail changed on the server.
@@ -104,6 +106,8 @@ pub(super) enum Opened {
     Draft,
     File,
     Links,
+    /// How to leave the mailing list of this message.
+    List(MessageId),
 }
 
 /// Data that is loaded as a whole.
@@ -208,6 +212,7 @@ pub(super) enum Overlay {
 pub(super) enum Confirmed {
     Send(Change),
     Purge(Vec<MessageId>),
+    Unsubscribe(MessageId),
     DeleteDraft(Option<DraftId>),
     DeleteRule(Uuid),
     BlockSender(String),
@@ -656,6 +661,10 @@ impl App {
                     None => {}
                 }
             }
+            Then::Unsubscribed if data["status"] == "done" => {
+                self.say("You asked the list to stop. It can take some days");
+            }
+            Then::Unsubscribed => {}
             Then::Stopped(id) if self.composer.is_none() => {
                 self.say("It was not sent. Here is the draft");
                 self.open_later(Op::DraftGet { id }, Opened::Draft);
@@ -711,6 +720,7 @@ impl App {
             | Then::Open { .. }
             | Then::Exported(_)
             | Then::Stopped(_)
+            | Then::Unsubscribed
             | Then::Nothing => {}
         }
         error
@@ -779,6 +789,7 @@ impl App {
                 self.read_picture();
             }
             Opened::Links => self.pick_link(read(data)?),
+            Opened::List(id) => self.ask_unsubscribe(id, read(data)?),
         }
         Ok(())
     }
@@ -1035,6 +1046,7 @@ impl App {
             Command::PreviousFile => self.open_file_beside(false),
             Command::SaveAllFiles => self.ask_save_all(),
             Command::Links => self.load_links(),
+            Command::Unsubscribe => self.load_list(),
             Command::HideFromAgents => self.hide_from_agents(),
             Command::Approve => self.decide(true),
             Command::Deny => self.decide(false),
@@ -1268,6 +1280,41 @@ impl App {
                 self.open_later(Op::MessageLinks { id }, Opened::Links);
             }
         }
+    }
+
+    fn load_list(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let id = reader.messages[reader.focus].message.head.id;
+        self.open_later(Op::MessageList { id }, Opened::List(id));
+    }
+
+    fn ask_unsubscribe(&mut self, id: MessageId, preview: Preview) {
+        let Preview::Unsubscribe {
+            from,
+            way,
+            warnings,
+            ..
+        } = preview
+        else {
+            return;
+        };
+        let (question, confirmed) = match &way {
+            Unsubscribe::Page { url } => (
+                format!("{from} has only a web page for this. Open it in the browser?"),
+                Confirmed::OpenOutside(url.into()),
+            ),
+            _ => (
+                format!("Unsubscribe from {from}?"),
+                Confirmed::Unsubscribe(id),
+            ),
+        };
+        let mut text: Vec<String> = warnings.iter().map(|text| format!("! {text}")).collect();
+        text.push(question);
+        text.push(super::text::cut(
+            &super::view::way(&way),
+            ADDRESS_IN_QUESTION,
+        ));
+        self.ask(text, confirmed);
     }
 
     fn pick_link(&mut self, links: Vec<Link>) {
@@ -1735,6 +1782,9 @@ impl App {
                 format!("send to {}", [to, cc, bcc].concat().join(","))
             }
             Ok(Preview::Messages { action, .. }) => action.to_string(),
+            Ok(Preview::Unsubscribe { .. }) => {
+                return self.say("Each unsubscribe needs your approval. No rule allows it");
+            }
             Err(error) => return self.complain(error.to_string()),
         };
         self.ask_rule(format!("allow {what} by {}", approval.agent));
@@ -2032,6 +2082,10 @@ impl App {
                 let text = format!("Deleted: {}", messages(ids.len()));
                 self.change(Change::Purge { ids }, Vec::new(), Some(text));
                 self.back_to_list();
+            }
+            Confirmed::Unsubscribe(id) => {
+                self.say("Asking the list to stop ...");
+                self.call(Op::Change(Change::Unsubscribe { id }), Then::Unsubscribed);
             }
             Confirmed::DeleteDraft(id) => {
                 self.close_composer();

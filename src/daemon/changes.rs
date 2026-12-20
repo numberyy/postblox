@@ -11,6 +11,7 @@ use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use super::drafts::{is_address, is_being_sent, not_an_address};
+use super::unsubscribe::{needs_a_browser, List};
 use super::{actor, policy, Daemon};
 use crate::db::{self, approvals::NewApproval, audit::NewAuditEntry, DbError};
 use crate::guard::guard;
@@ -61,6 +62,7 @@ const STOPPED_NEXT: &str =
 enum Target {
     Messages(Vec<MessageSummary>),
     Draft(Box<DraftView>),
+    List(Box<List>),
 }
 
 impl Daemon {
@@ -83,17 +85,17 @@ impl Daemon {
                 }
             }
         }
-        let what = self.preview(change, &target, None).await?.title();
-        let entry = audit_entry(caller, change, json!({"what": what}));
+        let preview = self.preview(change, &target, None).await?;
+        let entry = audit_entry(caller, change, json!({"what": preview.title()}));
         let mut tx = db::write(&self.pool).await?;
         let claimed = match &target {
             Target::Draft(view) => Some(claim(&mut tx, &view.draft).await?),
-            Target::Messages(_) => None,
+            Target::Messages(_) | Target::List(_) => None,
         };
         db::audit::record(&mut *tx, &entry).await?;
         tx.commit().await.map_err(DbError::from)?;
         drop(admission);
-        self.apply(change, claimed).await
+        self.apply(change, claimed, &preview).await
     }
 
     async fn target(&self, caller: &Caller, change: &Change) -> Result<Target, RpcError> {
@@ -121,6 +123,13 @@ impl Daemon {
                     return Err(is_being_sent());
                 }
                 return Ok(Target::Draft(Box::new(self.draft_view(draft).await?)));
+            }
+            Change::Unsubscribe { id } => {
+                let list = self.list_of(caller, *id).await?;
+                return match list.needs_a_browser() {
+                    true => Err(needs_a_browser()),
+                    false => Ok(Target::List(Box::new(list))),
+                };
             }
             Change::Purge { .. } if is_agent => {
                 return Err(RpcError::denied(
@@ -187,6 +196,13 @@ impl Daemon {
                 };
                 Ok((Effect::Ask, Some(reason)))
             }
+            // The address of the request comes from a stranger, so no rule
+            // allows it without a look.
+            Target::List(list) => {
+                let account = list.message.account_id;
+                let effect = policy::decide(&rules, agent, Action::Change, account, &[]);
+                Ok((policy::strictest(vec![effect, Effect::Ask]), None))
+            }
             Target::Messages(messages) => {
                 let mut effects = Vec::new();
                 for account in accounts_of(messages) {
@@ -234,7 +250,7 @@ impl Daemon {
         let preview = serde_json::to_value(self.preview(change, target, reason).await?);
         let draft_id = match target {
             Target::Draft(view) => Some(view.draft.id),
-            Target::Messages(_) => None,
+            Target::Messages(_) | Target::List(_) => None,
         };
         let approval = db::approvals::create(
             &self.pool,
@@ -273,6 +289,7 @@ impl Daemon {
                 let account = self.existing_account(view.draft.account_id).await?;
                 return Ok(send_preview(&account, view, reason));
             }
+            Target::List(list) => return Ok(list.preview()),
             Target::Messages(messages) => messages,
         };
         let what = match change {
@@ -289,7 +306,9 @@ impl Daemon {
             }
             Change::Trash { .. } => "move to the trash".into(),
             Change::Purge { .. } => "delete for good".into(),
-            Change::Send { .. } => "send".into(),
+            Change::Send { .. } | Change::Unsubscribe { .. } => {
+                return Err(RpcError::internal("this is not a change of messages"))
+            }
         };
         let mut action = Action::Change;
         for account in accounts_of(messages) {
@@ -354,7 +373,7 @@ impl Daemon {
 
         let daemon = self.clone();
         self.running.spawn(async move {
-            let result = guard(daemon.apply(&change, claimed))
+            let result = guard(daemon.apply(&change, claimed, &preview))
                 .await
                 .unwrap_or_else(|defect| Err(RpcError::internal(defect)));
             let (state, result) = match result {
@@ -374,16 +393,24 @@ impl Daemon {
         self.hub.publish(Topic::ApprovalDecided, json!({"id": id}));
     }
 
-    async fn apply(&self, change: &Change, claimed: Option<Draft>) -> Result<Value, RpcError> {
+    async fn apply(
+        &self,
+        change: &Change,
+        claimed: Option<Draft>,
+        seen: &Preview,
+    ) -> Result<Value, RpcError> {
         let ids = match (change, claimed) {
             (Change::Send { resend, .. }, Some(draft)) => {
                 let before = resend.then_some(SendState::Unknown);
-                return match self.hold(&draft, before).await {
-                    true => self.send(draft).await,
-                    false => Ok(json!({"status": STOPPED, "next": STOPPED_NEXT})),
-                };
+                return self.hold_and_send(draft, before).await;
             }
             (Change::Send { .. }, None) => return Err(is_being_sent()),
+            (Change::Unsubscribe { id }, _) => {
+                let Preview::Unsubscribe { way, .. } = seen else {
+                    return Err(RpcError::internal("the request does not say how"));
+                };
+                return self.unsubscribe(*id, way).await;
+            }
             (Change::Mark { ids, .. }, _)
             | (Change::Archive { ids }, _)
             | (Change::Move { ids, .. }, _)
@@ -440,7 +467,9 @@ impl Daemon {
             Change::Archive { .. } => self.archive(account).await?,
             Change::Trash { .. } => self.folder(account, "trash").await?.id,
             Change::Move { folder, .. } => self.folder(account, folder).await?.id,
-            Change::Send { .. } => return Err(RpcError::internal("a draft is not a message")),
+            Change::Send { .. } | Change::Unsubscribe { .. } => {
+                return Err(RpcError::internal("this is not a change of messages"))
+            }
         };
         let request = |reply| Command::Move { ids, target, reply };
         Ok(self.sync.request(account, request).await?)
@@ -499,7 +528,19 @@ impl Daemon {
         }
     }
 
-    /// Send a claimed draft.
+    /// Send a claimed draft, if the person does not stop it. `before` is the
+    /// state of the draft before the claim.
+    pub(super) async fn hold_and_send(
+        &self,
+        draft: Draft,
+        before: Option<SendState>,
+    ) -> Result<Value, RpcError> {
+        match self.hold(&draft, before).await {
+            true => self.send(draft).await,
+            false => Ok(json!({"status": STOPPED, "next": STOPPED_NEXT})),
+        }
+    }
+
     async fn send(&self, draft: Draft) -> Result<Value, RpcError> {
         let copy = match self.submit(&draft).await {
             Ok(copy) => copy,
@@ -638,6 +679,7 @@ fn audit_entry(caller: &Caller, change: &Change, details: Value) -> NewAuditEntr
         Change::Move { ids, .. } => ("message.move", ids[0].to_string()),
         Change::Trash { ids } => ("message.trash", ids[0].to_string()),
         Change::Purge { ids } => ("message.purge", ids[0].to_string()),
+        Change::Unsubscribe { id } => ("message.unsubscribe", id.to_string()),
     };
     NewAuditEntry {
         actor: actor(caller),

@@ -16,6 +16,7 @@ use super::rows::Rows;
 use super::rules;
 use super::text::{self, cut, fit, width, wrap};
 use super::theme::Theme;
+use crate::mail::unsubscribe::Unsubscribe;
 use crate::models::{Approval, ApprovalState, AttachmentDisposition, AuditEntry, FolderRole};
 use crate::ops::{DraftView, MessageView, Preview};
 
@@ -675,6 +676,20 @@ fn approval_title(approval: &Approval) -> String {
     }
 }
 
+/// What an unsubscribe does.
+pub(super) fn way(way: &Unsubscribe) -> String {
+    match way {
+        Unsubscribe::Request { url } => format!("It sends one request to {url}"),
+        Unsubscribe::Page { url } => url.clone(),
+        Unsubscribe::Mail { to, subject, text } => {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("It sends a message to {to}: {subject} {text}")
+                .trim_end()
+                .into()
+        }
+    }
+}
+
 fn approval_lines(approval: &Approval, columns: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut add = |label: &str, text: &str, style: Style| {
@@ -739,6 +754,23 @@ fn approval_lines(approval: &Approval, columns: usize, theme: &Theme) -> Vec<Lin
             lines.push(Line::raw(""));
             let rows = wrap(&text, columns).into_iter();
             lines.extend(rows.map(|row| text_line(&text[row], theme.text)));
+        }
+        Preview::Unsubscribe {
+            from,
+            subject,
+            way: how,
+            warnings,
+        } => {
+            for warning in &warnings {
+                add("Check", warning, theme.error);
+            }
+            add(
+                "Request",
+                &format!("unsubscribe from {from}"),
+                theme.heading(),
+            );
+            add("Subject", subject_of(Some(&subject)), theme.text);
+            add("How", &way(&how), theme.text);
         }
         Preview::Messages { what, messages, .. } => {
             let count = text::messages(messages.len());

@@ -32,6 +32,7 @@ pub enum Tool {
     Archive(Archive),
     Move(Move),
     Trash(Trash),
+    Unsubscribe(Unsubscribe),
     Approval(Approval),
     Sync(Sync),
     Sql(Sql),
@@ -250,6 +251,16 @@ pub struct Move {
     pub folder: String,
 }
 
+/// Leave the mailing list that sent a message. The person must always approve
+/// this. It does not move mail that is already here.
+#[derive(Debug, Clone, PartialEq, Args, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Unsubscribe {
+    /// Id of one message of the list.
+    #[schemars(with = "Uuid")]
+    pub id: MessageId,
+}
+
 /// Move messages to the trash.
 #[derive(Debug, Clone, PartialEq, Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -354,6 +365,7 @@ impl Tool {
             Self::Archive(Archive { ids }) => Op::Change(Change::Archive { ids }),
             Self::Move(Move { ids, folder }) => Op::Change(Change::Move { ids, folder }),
             Self::Trash(Trash { ids }) => Op::Change(Change::Trash { ids }),
+            Self::Unsubscribe(Unsubscribe { id }) => Op::Change(Change::Unsubscribe { id }),
             Self::Approval(Approval { id, wait_seconds }) => Op::ApprovalGet { id, wait_seconds },
             Self::Sync(Sync { account }) => Op::AccountSync { account },
             Self::Sql(Sql { query: None, .. }) => Op::SqlSchema {},
@@ -438,6 +450,7 @@ pub fn list() -> Vec<Value> {
         describe::<Archive>("archive", Writes),
         describe::<Move>("move", Writes),
         describe::<Trash>("trash", Destroys),
+        describe::<Unsubscribe>("unsubscribe", Destroys),
         describe::<Approval>("approval", Reads),
         describe::<Sync>("sync", Reads),
         describe::<Sql>("sql", Reads),
@@ -459,7 +472,7 @@ fn describe<T: JsonSchema>(name: &str, impact: Impact) -> Value {
         "annotations": {
             "readOnlyHint": matches!(impact, Impact::Reads),
             "destructiveHint": matches!(impact, Impact::Destroys),
-            "openWorldHint": name == "send",
+            "openWorldHint": matches!(name, "send" | "unsubscribe"),
         },
     })
 }

@@ -2898,6 +2898,7 @@ dependencies = [
  "idna",
  "mail-builder",
  "mail-parser",
+ "percent-encoding",
  "proptest",
  "serde",
  "strsim",

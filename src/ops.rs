@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::db::accounts::NewAccount;
 use crate::db::folders::FolderCounts;
 use crate::db::rules::NewRule;
-use crate::mail::{Prefill, ReplyKind};
+use crate::mail::{unsubscribe::Unsubscribe, Prefill, ReplyKind};
 use crate::models::{
     AccountId, Action, ApprovalState, Attachment, AttachmentId, Draft, DraftAttachment, DraftId,
     Folder, FolderId, Message, MessageId, SenderState, ThreadId,
@@ -119,6 +119,13 @@ pub enum Op {
     /// [`Link`](crate::mail::links::Link) list.
     #[serde(rename = "message.links")]
     MessageLinks {
+        /// The message.
+        id: MessageId,
+    },
+    /// Find out how to leave the mailing list of a message. Answer:
+    /// [`Preview::Unsubscribe`].
+    #[serde(rename = "message.list")]
+    MessageList {
         /// The message.
         id: MessageId,
     },
@@ -401,6 +408,11 @@ pub enum Change {
         /// The messages.
         ids: Vec<MessageId>,
     },
+    /// Leave the mailing list that sent a message.
+    Unsubscribe {
+        /// The message.
+        id: MessageId,
+    },
     /// Send a draft.
     Send {
         /// The draft.
@@ -561,6 +573,17 @@ pub enum Preview {
         /// Sender and subject of each message.
         messages: Vec<(String, String)>,
     },
+    /// The end of a mailing list.
+    Unsubscribe {
+        /// Address of the list.
+        from: String,
+        /// Subject of the message.
+        subject: String,
+        /// What happens.
+        way: Unsubscribe,
+        /// What the person may want to check.
+        warnings: Vec<String>,
+    },
 }
 
 impl Preview {
@@ -572,6 +595,7 @@ impl Preview {
                 [(_, subject)] => format!("{what}: {}", subject_or_none(subject)),
                 messages => format!("{what}: {} messages", messages.len()),
             },
+            Self::Unsubscribe { from, .. } => format!("unsubscribe from {from}"),
         }
     }
 }

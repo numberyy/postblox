@@ -20,6 +20,7 @@ use postblox::ipc::{self, Client, Hub};
 use postblox::models::{Account, AuthKind, TransportSecurity};
 use postblox::net::MailServer;
 use postblox::oauth::google::GoogleOAuthHttpClient;
+use postblox::one_click::{OneClick, OneClickError};
 use postblox::ops::{Credential, Op, Role};
 use postblox::secrets::file::FileSecretStore;
 use postblox::smtp::{SmtpError, SmtpSubmitter, Submission};
@@ -35,6 +36,9 @@ const PLAN: &str = "Message-ID: <plan-1@demo.example>\r\n";
 const PLAN_REPLY: &str =
     "Message-ID: <plan-2@demo.example>\r\nIn-Reply-To: <plan-1@demo.example>\r\n";
 
+const LIBRARY: &str =
+    "List-Unsubscribe: <mailto:leave@library.demo.example?subject=stop%20reminders>\r\n";
+
 const YOUR_MAIL: &[Mail<'static>] = &[
     ("Sarah Chen", "sarah@demo.example", "Plan for the next release", PLAN, 50, true,
      "Hi,\n\nhere is my proposal for the next release:\n\n- search by date\n- faster start\n- a screener for new senders\n\nCan you tell me until Friday what you think?\n\nSarah"),
@@ -42,7 +46,7 @@ const YOUR_MAIL: &[Mail<'static>] = &[
      "I like it. The screener is the most important part for me.\n\n> - search by date\n> - faster start\n> - a screener for new senders\n\nMarcus"),
     ("Priya Nair", "priya@demo.example", "Lunch on Friday?", "", 5, false,
      "A few of us go to the noodle place at 12:30. Do you want to come along?"),
-    ("City Library", "no-reply@library.demo.example", "Your book is due in 3 days", "", 9, true,
+    ("City Library", "no-reply@library.demo.example", "Your book is due in 3 days", LIBRARY, 9, true,
      "The Pragmatic Programmer is due on Monday.\nYou can renew it online: https://library.demo.example/renew"),
     ("Tom Becker", "tom@demo.example", "Invoice 2041", "", 27, false,
      "Please find the invoice for December below.\n\nAmount: 420.00\nDue: in 14 days\n\nThank you,\nTom"),
@@ -157,6 +161,13 @@ impl SmtpSubmitter for NoDelivery {
     }
 }
 
+#[async_trait::async_trait]
+impl OneClick for NoDelivery {
+    async fn leave(&self, _: &str) -> Result<(), OneClickError> {
+        Ok(())
+    }
+}
+
 fn server(address: &str, mails: &[Mail<'_>]) -> FakeServer {
     let server = FakeServer::new();
     deliver(&server, address, mails);
@@ -231,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
         ]))),
         smtp: Arc::new(NoDelivery),
         sync: Default::default(),
+        one_click: Arc::new(NoDelivery),
         undo_time: std::time::Duration::from_secs(10),
         agents: AgentsConfig::default(),
     })

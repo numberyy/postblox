@@ -41,6 +41,7 @@ pub mod mcp;
 pub mod models;
 pub mod net;
 pub mod oauth;
+pub mod one_click;
 pub mod ops;
 pub mod paths;
 pub mod picture;

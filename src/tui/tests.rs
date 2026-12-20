@@ -22,6 +22,7 @@ use crate::db::search::SearchHit;
 use crate::db::senders::Sender;
 use crate::ipc::{Event, Topic};
 use crate::mail::links::Link;
+use crate::mail::unsubscribe::Unsubscribe;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
@@ -1384,6 +1385,81 @@ fn test_false_sender_is_marked_in_the_list_the_message_and_the_senders() {
     lab.key(KeyCode::Enter);
     lab.sees("service@paypa1.com");
     lab.sees("! paypa1.com looks like paypal.com");
+}
+
+fn unsubscribe(way: Unsubscribe, warnings: &[&str]) -> Preview {
+    Preview::Unsubscribe {
+        from: "news@shop.example".into(),
+        subject: "Sale".into(),
+        way,
+        warnings: warnings.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn test_unsubscribe_says_what_it_does_before_it_starts() {
+    let url = "https://shop.example/u?x=1";
+    let request = Unsubscribe::Request { url: url.into() };
+    let message = Unsubscribe::Mail {
+        to: "out@shop.example".into(),
+        subject: "stop".into(),
+        text: "id=7\n".into(),
+    };
+    for (way, text) in [
+        (
+            request,
+            "It sends one request to https://shop.example/u?x=1",
+        ),
+        (message, "It sends a message to out@shop.example: stop id=7"),
+    ] {
+        let mut lab = with_files(&[]);
+        let id = lab.hits[0].message.id;
+        lab.press("U");
+        let preview = unsubscribe(way, &["this sender is new"]);
+        lab.reply(Ok(serde_json::to_value(preview).unwrap()));
+        lab.sees("! this sender is new");
+        lab.sees("Unsubscribe from news@shop.example?");
+        lab.sees(text);
+        assert!(lab.calls.is_empty());
+        lab.wait();
+        lab.press("y");
+        let asked = &lab.calls.last().unwrap().op;
+        assert!(matches!(asked, Op::Change(Change::Unsubscribe { id: asked }) if *asked == id));
+        lab.reply(Ok(json!({"status": "done"})));
+        lab.sees("You asked the list to stop");
+    }
+    let mut lab = with_files(&[]);
+    lab.press("U");
+    let page = unsubscribe(Unsubscribe::Page { url: url.into() }, &[]);
+    lab.reply(Ok(serde_json::to_value(page).unwrap()));
+    lab.sees("has only a web page for this. Open it in the browser?");
+    lab.sees(url);
+    lab.wait();
+    lab.press("y");
+    assert_eq!(lab.app.errands, [Errand::Open(url.into())]);
+}
+
+#[test]
+fn test_request_to_unsubscribe_shows_the_target_and_gets_no_rule() {
+    let mut lab = Lab::new(&[]);
+    let mut request = approval("codex", "");
+    let way = Unsubscribe::Request {
+        url: "https://shop.example/u".into(),
+    };
+    request.preview = serde_json::to_value(unsubscribe(way, &["look"])).unwrap();
+    lab.approvals = vec![request];
+    lab.press("A");
+    for text in [
+        "unsubscribe from news@shop.example",
+        "https://shop.example/u",
+        "Sale",
+        "look",
+    ] {
+        lab.sees(text);
+    }
+    lab.press("a");
+    lab.sees("Each unsubscribe needs your approval");
+    assert!(lab.calls.is_empty());
 }
 
 #[test]

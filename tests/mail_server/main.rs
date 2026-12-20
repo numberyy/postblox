@@ -14,6 +14,7 @@ use postblox::ipc::{self, Client, ClientError, Hub};
 use postblox::models::{Account, Approval, AuthKind, MessageId, TransportSecurity};
 use postblox::net::MailServer;
 use postblox::oauth::google::GoogleOAuthHttpClient;
+use postblox::one_click::OneClickClient;
 use postblox::ops::{Change, Credential, Op, Role};
 use postblox::secrets::file::FileSecretStore;
 use postblox::smtp::LiveSubmitter;
@@ -101,6 +102,7 @@ impl Lab {
             imap: Arc::new(LiveConnector),
             smtp: Arc::new(LiveSubmitter),
             sync: Default::default(),
+            one_click: Arc::new(OneClickClient::new().unwrap()),
             undo_time: std::time::Duration::ZERO,
             agents: AgentsConfig::default(),
         })

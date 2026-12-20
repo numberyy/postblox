@@ -28,6 +28,8 @@ release.
   over MCP.
 - Files: go to the next one, save all of them, drop files into the composer, and
   remove one of them.
+- Unsubscribe: `U` in a conversation leaves the mailing list, with one request, a
+  message or its web page. Agents can ask for it with `unsubscribe`.
 - A warning for a new sender who looks like somebody that you know: the same name
   with another address, or a site such as `paypa1.com`. Agents get it too.
 - Rules that hide mail from agents by person or subject, such as

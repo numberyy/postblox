@@ -7,6 +7,7 @@
 //! - [`text`] — removes characters that a reader can not see.
 //! - [`reply`] — starts a reply or a forward.
 //! - [`reply_extract`] — the new text of a reply, without quotes.
+//! - [`unsubscribe`] — how to leave a mailing list.
 //! - [`builder`] — the bytes of an outgoing message.
 
 #![deny(clippy::correctness)]
@@ -23,6 +24,7 @@ pub mod parser;
 pub mod reply;
 pub mod reply_extract;
 pub mod text;
+pub mod unsubscribe;
 
 pub use parser::{parse_addresses, Disposition, ParsedAttachment, ParsedEmail};
 pub use reply::{prefill, Original, Prefill, ReplyKind};

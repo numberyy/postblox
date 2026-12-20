@@ -7,7 +7,7 @@
 //! - [`changes`] — everything that changes mail on the server, and the
 //!   approvals for it. [`policy`] decides what needs an approval, and
 //!   [`hold`] gives the person time to stop a message. [`sight`] knows what
-//!   the rules hide.
+//!   the rules hide. [`unsubscribe`] leaves mailing lists.
 
 mod accounts;
 mod agent;
@@ -19,6 +19,7 @@ mod policy;
 mod sight;
 #[cfg(test)]
 mod tests;
+mod unsubscribe;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ use crate::ipc::{Caller, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
 use crate::models::{Account, DraftId, MessageId};
 use crate::net::NetError;
 use crate::oauth::google::GoogleOAuth;
+use crate::one_click::OneClick;
 use crate::ops::{Op, Role, Welcome};
 use crate::secrets::SecretStore;
 use crate::smtp::{SmtpError, SmtpSubmitter};
@@ -76,6 +78,8 @@ pub struct Services {
     pub smtp: Arc<dyn SmtpSubmitter>,
     /// Times of the sync.
     pub sync: SyncConfig,
+    /// Requests to mailing lists.
+    pub one_click: Arc<dyn OneClick>,
     /// Time in which the person can stop a message before it goes out.
     pub undo_time: Duration,
     /// Limits for agents.
@@ -91,6 +95,7 @@ pub struct Daemon {
     imap: Arc<dyn ImapConnector>,
     smtp: Arc<dyn SmtpSubmitter>,
     sync: SyncManager,
+    one_click: Arc<dyn OneClick>,
     undo_time: Duration,
     agents: AgentsConfig,
     /// Requests and approved changes that run.
@@ -133,6 +138,7 @@ impl Daemon {
             imap: services.imap,
             smtp: services.smtp,
             sync,
+            one_click: services.one_click,
             undo_time: services.undo_time,
             agents: services.agents,
             running: TaskTracker::new(),
@@ -200,6 +206,7 @@ impl Daemon {
                 let message = self.message(id).await?;
                 reply(self.links(id, message.text_body.as_deref()).await?)
             }
+            Op::MessageList { id } => reply(self.list_of(caller, id).await?.preview()),
             Op::AttachmentGet { id } => reply(self.attachment(caller, id).await?),
             Op::AttachmentExport { id, destination } => {
                 reply(self.export_attachment(id, &destination).await?)
