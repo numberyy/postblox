@@ -1091,10 +1091,38 @@ fn test_list_that_did_not_load_is_not_shown_as_empty() {
 }
 
 #[test]
+fn test_missing_account_is_reported_only_after_the_daemon_said_so() {
+    for (accounts, text) in [
+        (vec![account("me@example.com")], "There is no mail here."),
+        (vec![], view::NO_ACCOUNT),
+    ] {
+        let mut lab = Lab::new(&[]);
+        lab.app = App::new(ThemeName::Dark, Instant::now());
+        lab.press("c");
+        lab.sees("The accounts are not loaded yet");
+        lab.app.connected();
+        let calls = std::mem::take(&mut lab.app.calls);
+        let (late, first): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|call| matches!(call.op, Op::AccountList {}));
+        assert_eq!(late.len(), 1);
+        for call in first {
+            let data = lab.read(&call.op).unwrap();
+            lab.app.on_answer(call.then, Ok(data));
+        }
+        lab.sees("Loading ...");
+        for call in late {
+            lab.app.on_answer(call.then, Ok(json!(accounts)));
+        }
+        lab.sees(text);
+    }
+}
+
+#[test]
 fn test_message_is_written_from_the_account_of_the_open_mail() {
     let mut lab = Lab::new(&["One"]);
     let other = account("other@example.com");
-    lab.app.accounts.push(other.clone());
+    lab.app.accounts.as_mut().unwrap().push(other.clone());
     lab.hits[0].message.account_id = other.id;
     lab.key(KeyCode::Enter);
     lab.press("c");
@@ -1165,7 +1193,7 @@ fn test_tick_draws_only_when_a_message_ends() {
 async fn test_open_message_that_can_not_be_saved_is_not_dropped_in_silence() {
     let mut program = super::Program::new(ThemeName::Dark, None);
     assert!(program.save_open_message().await.is_ok());
-    program.app.accounts = vec![account("me@example.com")];
+    program.app.accounts = Some(vec![account("me@example.com")]);
     for key in ['c', 'a'] {
         program.app.on_key(KeyEvent::from(KeyCode::Char(key)));
     }

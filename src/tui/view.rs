@@ -200,7 +200,8 @@ fn draw_conversations(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &
             _ if !app.is_connected => "Loading ...",
             State::New => "Loading ...",
             State::Failed => "The list did not load. Try again: ctrl-r",
-            State::Loaded if app.accounts.is_empty() => NO_ACCOUNT,
+            State::Loaded if app.accounts.is_none() => "Loading ...",
+            State::Loaded if app.has_no_account() => NO_ACCOUNT,
             State::Loaded if app.mail.source.is_search() => {
                 "Nothing found. Trash and spam are not searched without in:anywhere."
             }
@@ -523,7 +524,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
             theme,
         ),
         Page::Rules => draw_rows(frame, area, &app.rules, theme, |rule| {
-            rules::describe(rule, &app.accounts)
+            rules::describe(rule, app.accounts())
         }),
         Page::Activity if app.activity.items.is_empty() => {
             draw_empty(frame, area, "Nothing was changed yet.", theme);

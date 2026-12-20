@@ -325,7 +325,8 @@ pub(super) enum Errand {
 #[derive(Debug)]
 pub(super) struct App {
     pub(super) theme: ThemeName,
-    pub(super) accounts: Vec<Account>,
+    /// `None` until the daemon has answered.
+    pub(super) accounts: Option<Vec<Account>>,
     pub(super) folders: Vec<FolderView>,
     pub(super) mail: MailList,
     pub(super) reader: Option<Reader>,
@@ -363,7 +364,7 @@ impl App {
     pub(super) fn new(theme: ThemeName, now: Instant) -> Self {
         Self {
             theme,
-            accounts: Vec::new(),
+            accounts: None,
             folders: Vec::new(),
             mail: MailList::new(),
             reader: None,
@@ -405,7 +406,16 @@ impl App {
     }
 
     pub(super) fn email(&self, id: AccountId) -> &str {
-        email(&self.accounts, id)
+        email(self.accounts(), id)
+    }
+
+    pub(super) fn accounts(&self) -> &[Account] {
+        self.accounts.as_deref().unwrap_or_default()
+    }
+
+    /// The daemon said that there is no account.
+    pub(super) fn has_no_account(&self) -> bool {
+        self.accounts.as_ref().is_some_and(Vec::is_empty)
     }
 
     pub(super) fn waiting_approvals(&self) -> usize {
@@ -623,7 +633,7 @@ impl App {
 
     fn show_part(&mut self, part: Part, data: Value) -> Result<(), serde_json::Error> {
         match part {
-            Part::Accounts => self.accounts = read(data)?,
+            Part::Accounts => self.accounts = Some(read(data)?),
             Part::Folders => self.folders = read(data)?,
             Part::Approvals => {
                 // Waiting requests first, in the order in which they came.
@@ -1261,11 +1271,12 @@ impl App {
             (None, Source::Folder { id, .. }) => of_folder(*id),
             (None, Source::Inbox | Source::Search(_)) => None,
         };
-        let account = account.or_else(|| Some(self.accounts.first()?.id));
+        let account = account.or_else(|| Some(self.accounts().first()?.id));
         self.leave();
         match account {
             Some(account) => self.composer = Some(Composer::new(account)),
-            None => self.complain(super::view::NO_ACCOUNT),
+            None if self.has_no_account() => self.complain(super::view::NO_ACCOUNT),
+            None => self.complain("The accounts are not loaded yet"),
         }
     }
 
@@ -1487,7 +1498,7 @@ impl App {
 
     fn delete_rule(&mut self) {
         if let Some(rule) = self.rules.current() {
-            let text = rules::describe(rule, &self.accounts);
+            let text = rules::describe(rule, self.accounts());
             let id = rule.id;
             self.ask(
                 vec![format!("Delete the rule \"{text}\"?")],
@@ -1550,7 +1561,7 @@ impl App {
 
     fn pick_place(&mut self) {
         let mut items = vec![Item {
-            text: match self.accounts.len() {
+            text: match self.accounts().len() {
                 0 | 1 => "Inbox".into(),
                 _ => "Inbox of all accounts".into(),
             },
@@ -1575,7 +1586,8 @@ impl App {
         }
         for view in &self.folders {
             let folder = &view.folder;
-            if !folder.selectable || (self.accounts.len() == 1 && folder.role == FolderRole::Inbox)
+            if !folder.selectable
+                || (self.accounts().len() == 1 && folder.role == FolderRole::Inbox)
             {
                 continue;
             }
@@ -1583,7 +1595,7 @@ impl App {
                 FolderRole::Drafts => format!("{} on the server", folder.name),
                 _ => folder.name.clone(),
             };
-            let title = match self.accounts.len() {
+            let title = match self.accounts().len() {
                 0 | 1 => name,
                 _ => format!("{name}  {}", self.email(folder.account_id)),
             };
@@ -1634,7 +1646,7 @@ impl App {
             self.complain("The draft is already stored in this account");
             return;
         }
-        let items = self.accounts.iter().map(|account| Item {
+        let items = self.accounts().iter().map(|account| Item {
             text: account.email.clone(),
             detail: String::new(),
             choice: Choice::Sender(account.id),
@@ -1697,7 +1709,7 @@ impl App {
                 self.show_source(Source::Search(text.into()));
             }
             Purpose::Rule => {
-                let rule = rules::parse(text, &self.accounts)?;
+                let rule = rules::parse(text, self.accounts())?;
                 let waits = match self.page == Page::Approvals && self.waiting_approvals() > 0 {
                     true => ". It is for later requests; this one still waits",
                     false => "",
@@ -1769,7 +1781,7 @@ impl App {
 
     /// Accounts that do not work, for the top line.
     pub(super) fn broken_accounts(&self) -> impl Iterator<Item = &Account> {
-        self.accounts
+        self.accounts()
             .iter()
             .filter(|account| account.sync_status == SyncStatus::Error)
     }
