@@ -275,6 +275,7 @@ pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64)
         folder_name: "INBOX".into(),
         attachment_count: 0,
         is_new_sender: false,
+        sender_warning: None,
     }
 }
 
@@ -289,6 +290,7 @@ fn message_view(hit: &SearchHit) -> MessageView {
         attachments: Vec::new(),
         link_count: 0,
         is_new_sender: false,
+        sender_warning: None,
     }
 }
 
@@ -611,6 +613,7 @@ fn test_new_senders_are_accepted_at_once_and_blocked_after_a_question() {
             address: address.into(),
             subject: Some(format!("Hello from {address}")),
             state: SenderState::New,
+            warning: None,
             since: Utc::now(),
         })
         .into();
@@ -1356,6 +1359,31 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
     lab.press("l");
     lab.sees("This message has no links");
     assert!(lab.calls.is_empty());
+}
+
+#[test]
+fn test_false_sender_is_marked_in_the_list_the_message_and_the_senders() {
+    let mut lab = Lab::new(&["Invoice"]);
+    let text = "paypa1.com looks like paypal.com, which you know";
+    lab.app.mail.rows.items[0].hits[0].sender_warning = Some(text.into());
+    lab.sees("[check] Invoice");
+    let mut lab = with_files(&[]);
+    let view = &mut lab.app.reader.as_mut().unwrap().messages[0];
+    view.is_new_sender = true;
+    view.sender_warning = Some(text.into());
+    lab.sees("! This can be a false sender: paypa1.com looks like paypal.com");
+    lab.app.senders.items = vec![Sender {
+        address: "service@paypa1.com".into(),
+        subject: Some("Invoice".into()),
+        state: SenderState::New,
+        warning: Some(text.into()),
+        since: Utc::now(),
+    }];
+    lab.senders = lab.app.senders.items.clone();
+    lab.press("gnew");
+    lab.key(KeyCode::Enter);
+    lab.sees("service@paypa1.com");
+    lab.sees("! paypa1.com looks like paypal.com");
 }
 
 #[test]

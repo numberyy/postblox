@@ -2,6 +2,7 @@
 //!
 //! - [`parser`] — the bytes of a message in, [`ParsedEmail`] out.
 //! - [`html`] — the text that a reader of HTML mail sees.
+//! - [`imposter`] — finds senders that look like somebody else.
 //! - [`links`] — the links of a message, with their addresses.
 //! - [`text`] — removes characters that a reader can not see.
 //! - [`reply`] — starts a reply or a forward.
@@ -16,6 +17,7 @@
 
 pub mod builder;
 pub mod html;
+pub mod imposter;
 pub mod links;
 pub mod parser;
 pub mod reply;

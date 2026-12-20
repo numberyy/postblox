@@ -28,6 +28,8 @@ release.
   over MCP.
 - Files: go to the next one, save all of them, drop files into the composer, and
   remove one of them.
+- A warning for a new sender who looks like somebody that you know: the same name
+  with another address, or a site such as `paypa1.com`. Agents get it too.
 - Rules that hide mail from agents by person or subject, such as
   `deny read with *@bank.example`. `h` in a conversation writes one.
 - A message waits 10 seconds before it goes out. `z` stops it, also when an agent

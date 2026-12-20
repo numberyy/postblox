@@ -489,6 +489,8 @@ pub struct MessageView {
     pub link_count: usize,
     /// Whether the sender waits in the screener.
     pub is_new_sender: bool,
+    /// As in [`Sender::warning`](crate::db::senders::Sender::warning).
+    pub sender_warning: Option<String>,
 }
 
 /// First content of a reply or forward.

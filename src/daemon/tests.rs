@@ -1574,6 +1574,49 @@ async fn test_agent_search_rows_are_short_and_paged() {
 }
 
 #[tokio::test]
+async fn test_false_sender_is_named_to_the_person_and_not_to_an_agent() {
+    let lab = Lab::new(&[mail("one", "", "x")]).await;
+    let from = "Message-ID: <two>\r\nFrom: Ann <ann@examp1e.com>\r\nSubject: two\r\n\r\nPay now";
+    lab.server.change(|s| s.deliver("INBOX", from));
+    lab.sync().await;
+    let hit = lab.find("subject:two").await.remove(0);
+    let known = "examp1e.com looks like example.com, which you know";
+    assert_eq!(hit.sender_warning.as_deref(), Some(known));
+    let id = hit.message.id;
+    let view: MessageView = lab.owner(Op::MessageGet { id }).await.unwrap();
+    assert_eq!(view.sender_warning.as_deref(), Some(known));
+
+    let read = Op::MailRead {
+        ids: vec![id],
+        thread: false,
+        offset: 0,
+        limit: 100,
+        links: false,
+    };
+    for op in [read, search("subject:two", 1, 0)] {
+        let answer = lab.agent(op).await.unwrap();
+        let warning = answer["items"][0]["sender_warning"].as_str().unwrap();
+        assert!(warning.starts_with("this sender looks like"), "{warning}");
+        assert!(
+            !answer.to_string().contains("example.com, which"),
+            "{answer}"
+        );
+    }
+    let usual = lab.agent(search("subject:one", 1, 0)).await.unwrap();
+    assert_eq!(usual["items"][0].get("sender_warning"), None);
+
+    let draft = lab.draft(&lab.agent, "ann@examp1e.com").await;
+    let view: DraftView = lab.owner(Op::DraftGet { id: draft }).await.unwrap();
+    assert_eq!(
+        view.warnings,
+        [
+            "ann@examp1e.com looks like somebody else whom you know",
+            "first message to ann@examp1e.com"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_screened_sender_is_hidden_from_agents_until_accepted() {
     let agents = AgentsConfig {
         screen_new_senders: true,

@@ -87,6 +87,8 @@ pub struct SearchHit {
     pub attachment_count: i64,
     /// Whether the sender waits in the screener.
     pub is_new_sender: bool,
+    /// As in [`Sender::warning`](crate::db::senders::Sender::warning).
+    pub sender_warning: Option<String>,
 }
 
 impl Query {
@@ -279,7 +281,9 @@ macro_rules! hit_cols {
             files!(),
             " AS attachment_count, ",
             is_new_sender!(),
-            " AS is_new_sender"
+            " AS is_new_sender, \
+             (SELECT s.warning FROM senders s WHERE s.address = m.from_addr AND s.state = 'new') \
+             AS sender_warning"
         )
     };
 }
