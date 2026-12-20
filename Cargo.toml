@@ -1,6 +1,6 @@
 [package]
 name = "postblox"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.98"
 description = "Email for you and your coding agents: a terminal mail program, a JSON command line and an MCP server."
@@ -10,18 +10,26 @@ repository = "https://github.com/numberyy/postblox"
 readme = "README.md"
 keywords = ["email", "imap", "tui", "mcp", "sqlite"]
 categories = ["email", "command-line-utilities", "database"]
-exclude = [".github/", "assets/"]
+include = [
+    "/src",
+    "/migrations",
+    "/tests",
+    "/postblox.toml.example",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-*",
+]
 
 [workspace]
 resolver = "2"
 members = ["crates/postblox-mail"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/numberyy/postblox"
-documentation = "https://docs.rs/postblox"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -54,7 +62,8 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
-postblox-mail = { path = "crates/postblox-mail" }
+# The two crates have one version and go to crates.io together.
+postblox-mail = { path = "crates/postblox-mail", version = "=0.1.0" }
 anyhow = "1"
 base64 = { workspace = true }
 reqwest = { version = "0.13", features = ["form", "json", "rustls"], default-features = false }
