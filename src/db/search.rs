@@ -12,8 +12,11 @@ use crate::db::messages::{is_best_copy, message_summary_cols};
 use crate::db::DbError;
 use crate::models::{AccountId, FolderId, FolderRole, MessageSummary};
 
-/// Most rows that one search returns.
+/// Most rows for one page of a client.
 pub const MAX_LIMIT: i64 = 200;
+
+/// Most rows that one query returns.
+pub(crate) const MAX_HITS: i64 = 10_000;
 
 /// Where to look.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -322,7 +325,7 @@ pub async fn conversations(
         .await?)
 }
 
-/// Run a query, newest first.
+/// Run a query, newest first. Returns at most 10,000 rows.
 ///
 /// # Errors
 ///
@@ -422,7 +425,7 @@ pub async fn search(
         sql.push(is_new_sender!());
     }
     sql.push(" ORDER BY m.internal_date DESC, m.uid DESC LIMIT ")
-        .push_bind(limit.clamp(1, MAX_LIMIT + 1));
+        .push_bind(limit.clamp(1, MAX_HITS));
     sql.push(" OFFSET ").push_bind(offset.max(0));
     Ok(sql.build_query_as().fetch_all(pool).await?)
 }

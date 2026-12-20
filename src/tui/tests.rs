@@ -25,8 +25,8 @@ use crate::mail::links::Link;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
-    AttachmentId, AuthKind, Draft, DraftId, Folder, FolderId, FolderRole, Message, MessageId,
-    MessageSummary, SendState, SenderState, SyncStatus, ThreadId, TransportSecurity,
+    AttachmentId, AuthKind, Draft, DraftId, Effect, Folder, FolderId, FolderRole, Message,
+    MessageId, MessageSummary, SendState, SenderState, SyncStatus, ThreadId, TransportSecurity,
 };
 use crate::ops::{AttachmentView, Change, DraftView, FolderView, MessageView, Op, Preview};
 
@@ -589,7 +589,7 @@ fn test_rule_from_an_approval_can_be_changed_before_it_is_stored() {
         panic!("expected a rule");
     };
     let recipients = "ann@example.com,hidden@example.com";
-    assert_eq!(rule.recipients.as_deref(), Some(recipients));
+    assert_eq!(rule.addresses.as_deref(), Some(recipients));
     assert_eq!(rule.agent.as_deref(), Some("codex"));
 }
 
@@ -1356,6 +1356,27 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
     lab.press("l");
     lab.sees("This message has no links");
     assert!(lab.calls.is_empty());
+}
+
+#[test]
+fn test_mail_with_a_person_is_hidden_after_the_rule_was_shown() {
+    let mut lab = with_files(&[]);
+    for (from, to) in [
+        ("ann@example.com", "me@example.com"),
+        ("ME@example.com", "ann@example.com"),
+    ] {
+        let head = &mut lab.app.reader.as_mut().unwrap().messages[0].message.head;
+        head.from_addr = from.into();
+        head.to_addrs = vec![to.to_string()].into();
+        lab.press("h");
+        lab.sees("deny read with ann@example.com");
+        lab.key(KeyCode::Enter);
+        let Some(Op::RuleCreate { rule }) = lab.pop() else {
+            panic!("expected a rule");
+        };
+        assert_eq!(rule.addresses.as_deref(), Some("ann@example.com"));
+        assert_eq!((rule.action, rule.effect), (Action::Read, Effect::Deny));
+    }
 }
 
 #[test]

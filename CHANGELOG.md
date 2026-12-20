@@ -28,6 +28,8 @@ release.
   over MCP.
 - Files: go to the next one, save all of them, drop files into the composer, and
   remove one of them.
+- Rules that hide mail from agents by person or subject, such as
+  `deny read with *@bank.example`. `h` in a conversation writes one.
 - A message waits 10 seconds before it goes out. `z` stops it, also when an agent
   sends it.
 - The mail program tells the terminal that an agent waits for you (OSC 7501), so

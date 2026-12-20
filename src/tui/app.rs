@@ -1035,6 +1035,7 @@ impl App {
             Command::PreviousFile => self.open_file_beside(false),
             Command::SaveAllFiles => self.ask_save_all(),
             Command::Links => self.load_links(),
+            Command::HideFromAgents => self.hide_from_agents(),
             Command::Approve => self.decide(true),
             Command::Deny => self.decide(false),
             Command::RuleForApproval => self.rule_for_approval(),
@@ -1737,6 +1738,20 @@ impl App {
             Err(error) => return self.complain(error.to_string()),
         };
         self.ask_rule(format!("allow {what} by {}", approval.agent));
+    }
+
+    fn hide_from_agents(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let head = &reader.messages[reader.focus].message.head;
+        let is_other = |address: &&String| {
+            let mut accounts = self.accounts().iter();
+            !accounts.any(|account| account.email.eq_ignore_ascii_case(address))
+        };
+        let mut people = std::iter::once(&head.from_addr).chain(head.to_addrs.as_slice());
+        match people.find(is_other) {
+            Some(address) => self.ask_rule(format!("deny read with {address}")),
+            None => self.say("This message names only you"),
+        }
     }
 
     fn ask_rule(&mut self, text: String) {

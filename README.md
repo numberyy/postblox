@@ -138,12 +138,19 @@ Change this on the rules page (`g`, then "Rules for agents"):
 
 ```
 allow|ask|deny  read|draft|change|delete|send  [to ADDRESS] [by AGENT] [in ACCOUNT]
+deny read  [with ADDRESS] [subject "TEXT"] [by AGENT] [in ACCOUNT]
 ```
 
 The strictest rule wins. `*` stands for any text in an address, and commas
 separate addresses. Every recipient must be allowed. One request of an agent has
 100 messages or fewer, so that you can see each of them. Agents can not delete
 for ever, add accounts, change rules, or approve.
+
+Hide mail from agents with the second form: `deny read with *@bank.example`, or
+`deny read subject "salary review"`. It hides each message from, to or in copy to
+the address, or with the text in its subject. For an agent, this mail does not
+exist. `h` in a conversation writes this rule for the sender. While such a rule
+holds for an agent, it can not use SQL.
 
 Mail is written by other people, and it can try to give orders to your agent.
 postblox removes the usual kinds of hidden text and all control characters, marks

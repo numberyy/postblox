@@ -6,7 +6,8 @@
 //! - [`drafts`] — drafts and their files.
 //! - [`changes`] — everything that changes mail on the server, and the
 //!   approvals for it. [`policy`] decides what needs an approval, and
-//!   [`hold`] gives the person time to stop a message.
+//!   [`hold`] gives the person time to stop a message. [`sight`] knows what
+//!   the rules hide.
 
 mod accounts;
 mod agent;
@@ -15,6 +16,7 @@ mod drafts;
 mod hold;
 mod mail;
 mod policy;
+mod sight;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
@@ -30,10 +32,15 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::AgentsConfig;
-use crate::db::{self, audit::NewAuditEntry, search::Query, DbError};
+use crate::db::{
+    self,
+    audit::NewAuditEntry,
+    search::{Query, MAX_LIMIT},
+    DbError,
+};
 use crate::imap::ImapConnector;
 use crate::ipc::{Caller, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
-use crate::models::{Account, AccountId, Action, DraftId, Effect, Rule};
+use crate::models::{Account, DraftId, MessageId};
 use crate::net::NetError;
 use crate::oauth::google::GoogleOAuth;
 use crate::ops::{Op, Role, Welcome};
@@ -183,6 +190,7 @@ impl Daemon {
                 offset,
             } => {
                 let query = Query::parse(&query).map_err(RpcError::bad_args)?;
+                let limit = limit.min(MAX_LIMIT);
                 reply(db::search::search(&self.pool, &query, limit, offset).await?)
             }
             Op::MessageGet { id } => reply(self.message_view(id).await?),
@@ -246,18 +254,13 @@ impl Daemon {
     }
 
     /// The accounts that a caller can see, or the one that they name by id
-    /// or address. An account with a `read` rule of `deny` does not exist for
-    /// the agent.
+    /// or address.
     async fn accounts(
         &self,
         caller: &Caller,
         name: Option<&str>,
     ) -> Result<Vec<Account>, RpcError> {
-        let mut accounts = db::accounts::list(&self.pool).await?;
-        if let Caller::Agent(agent) = caller {
-            let rules = db::rules::list(&self.pool).await?;
-            accounts.retain(|account| is_visible(&rules, agent, account.id));
-        }
+        let mut accounts = self.sight(caller).await?.accounts;
         if let Some(name) = name {
             accounts.retain(|account| {
                 account.email.eq_ignore_ascii_case(name) || account.id.to_string() == name
@@ -267,6 +270,14 @@ impl Daemon {
             }
         }
         Ok(accounts)
+    }
+
+    /// Whether the caller can see the new message of an event.
+    async fn hears(&self, caller: &Caller, event: &Value) -> Result<bool, RpcError> {
+        let id = MessageId::deserialize(&event["message_id"]).map_err(RpcError::internal)?;
+        let sight = self.sight(caller).await?;
+        let message = db::messages::summaries(&self.pool, &[id]).await?.pop();
+        Ok(message.is_some_and(|message| sight.sees(&message)))
     }
 
     async fn audit(&self, caller: &Caller, action: &str, target: Option<String>, details: Value) {
@@ -280,10 +291,6 @@ impl Daemon {
             tracing::error!(%error, action, "could not write the audit log");
         }
     }
-}
-
-fn is_visible(rules: &[Rule], agent: &str, account: AccountId) -> bool {
-    policy::decide(rules, agent, Action::Read, account, &[]) != Effect::Deny
 }
 
 /// Name of a caller in the audit log and in drafts.
@@ -348,9 +355,15 @@ impl Dispatcher for Daemon {
             Some(agent) if topic == Topic::MailNew => agent,
             _ => return false,
         };
-        match data["account_id"].as_str() {
-            Some(account) => self.accounts(caller, Some(account)).await.is_ok(),
-            None => data.is_null(),
+        if data.is_null() {
+            return true;
+        }
+        match self.hears(caller, data).await {
+            Ok(is_visible) => is_visible,
+            Err(error) => {
+                tracing::error!(error = error.message, "could not check an event");
+                false
+            }
         }
     }
 }

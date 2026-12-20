@@ -147,12 +147,10 @@ impl Daemon {
             return Err(RpcError::bad_args(format!("name 1 to {most} messages")));
         }
         let messages = db::messages::summaries(&self.pool, ids).await?;
-        let accounts = self.accounts(caller, None).await?;
-        let is_visible =
-            |message: &MessageSummary| accounts.iter().any(|a| a.id == message.account_id);
+        let sight = self.sight(caller).await?;
         for id in ids {
             let found = messages.iter().find(|message| message.id == *id);
-            if !found.is_some_and(is_visible) {
+            if !found.is_some_and(|message| sight.sees(message)) {
                 return Err(RpcError::not_found(format!("message {id} does not exist")));
             }
         }
