@@ -101,6 +101,7 @@ impl Lab {
             imap: Arc::new(LiveConnector),
             smtp: Arc::new(LiveSubmitter),
             sync: Default::default(),
+            undo_time: std::time::Duration::ZERO,
             agents: AgentsConfig::default(),
         })
         .await

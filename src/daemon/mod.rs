@@ -5,17 +5,20 @@
 //! - [`mail`] — reading for the person, [`agent`] — reading for agents.
 //! - [`drafts`] — drafts and their files.
 //! - [`changes`] — everything that changes mail on the server, and the
-//!   approvals for it. [`policy`] decides what needs an approval.
+//!   approvals for it. [`policy`] decides what needs an approval, and
+//!   [`hold`] gives the person time to stop a message.
 
 mod accounts;
 mod agent;
 mod changes;
 mod drafts;
+mod hold;
 mod mail;
 mod policy;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,13 +26,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::AgentsConfig;
 use crate::db::{self, audit::NewAuditEntry, search::Query, DbError};
 use crate::imap::ImapConnector;
 use crate::ipc::{Caller, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
-use crate::models::{Account, AccountId, Action, Effect, Rule};
+use crate::models::{Account, AccountId, Action, DraftId, Effect, Rule};
 use crate::net::NetError;
 use crate::oauth::google::GoogleOAuth;
 use crate::ops::{Op, Role, Welcome};
@@ -38,6 +42,7 @@ use crate::smtp::{SmtpError, SmtpSubmitter};
 use crate::sync::{SyncConfig, SyncError, SyncManager};
 
 use accounts::Credentials;
+use hold::Held;
 
 /// How long [`Daemon::stop`] waits for requests, such as a message that is
 /// being sent.
@@ -64,6 +69,8 @@ pub struct Services {
     pub smtp: Arc<dyn SmtpSubmitter>,
     /// Times of the sync.
     pub sync: SyncConfig,
+    /// Time in which the person can stop a message before it goes out.
+    pub undo_time: Duration,
     /// Limits for agents.
     pub agents: AgentsConfig,
 }
@@ -77,11 +84,16 @@ pub struct Daemon {
     imap: Arc<dyn ImapConnector>,
     smtp: Arc<dyn SmtpSubmitter>,
     sync: SyncManager,
+    undo_time: Duration,
     agents: AgentsConfig,
     /// Requests and approved changes that run.
     running: TaskTracker,
     /// Held while a request of an agent is compared with the limits.
     admission: Mutex<()>,
+    /// Messages that go out soon. Whoever removes one decides about it.
+    held: Mutex<HashMap<DraftId, Held>>,
+    /// The daemon ends, so nothing is held any more.
+    closing: CancellationToken,
 }
 
 impl Daemon {
@@ -114,14 +126,19 @@ impl Daemon {
             imap: services.imap,
             smtp: services.smtp,
             sync,
+            undo_time: services.undo_time,
             agents: services.agents,
             running: TaskTracker::new(),
             admission: Mutex::new(()),
+            held: Mutex::default(),
+            closing: CancellationToken::new(),
         }))
     }
 
-    /// Wait for running requests, then close the mail connections.
+    /// Wait for running requests, then close the mail connections. A message
+    /// that the person could still stop goes out now.
     pub async fn stop(&self) {
+        self.closing.cancel();
         self.running.close();
         if tokio::time::timeout(STOP_TIMEOUT, self.running.wait())
             .await
@@ -217,6 +234,7 @@ impl Daemon {
             Op::DraftList { account } => reply(self.drafts(caller, account.as_deref()).await?),
             Op::DraftGet { id } => reply(self.draft(caller, id).await?),
             Op::Change(change) => self.request_change(caller, &change).await,
+            Op::SendStop { draft_id } => reply(self.stop_sending(draft_id).await?),
             Op::SessionOpen { .. } => Err(RpcError::bad_args("the session is already open")),
             Op::MailAccounts {}
             | Op::MailSearch { .. }

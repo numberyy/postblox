@@ -51,6 +51,12 @@ const PREVIEW_LINKS: usize = 20;
 /// Characters of an address or a subject in a request with many messages.
 const PREVIEW_ROW_CHARS: usize = 100;
 
+/// Status of a send that the person stopped.
+const STOPPED: &str = "stopped";
+
+const STOPPED_NEXT: &str =
+    "The person stopped this message and has the draft. Do not send it again; ask them.";
+
 /// A change whose target exists and that the caller can see.
 enum Target {
     Messages(Vec<MessageSummary>),
@@ -354,6 +360,7 @@ impl Daemon {
                 .await
                 .unwrap_or_else(|defect| Err(RpcError::internal(defect)));
             let (state, result) = match result {
+                Ok(result) if result["status"] == STOPPED => (ApprovalState::Denied, result),
                 Ok(result) => (ApprovalState::Done, result),
                 Err(error) => (ApprovalState::Failed, json!(error)),
             };
@@ -371,7 +378,13 @@ impl Daemon {
 
     async fn apply(&self, change: &Change, claimed: Option<Draft>) -> Result<Value, RpcError> {
         let ids = match (change, claimed) {
-            (Change::Send { .. }, Some(draft)) => return self.send(draft).await,
+            (Change::Send { resend, .. }, Some(draft)) => {
+                let before = resend.then_some(SendState::Unknown);
+                return match self.hold(&draft, before).await {
+                    true => self.send(draft).await,
+                    false => Ok(json!({"status": STOPPED, "next": STOPPED_NEXT})),
+                };
+            }
             (Change::Send { .. }, None) => return Err(is_being_sent()),
             (Change::Mark { ids, .. }, _)
             | (Change::Archive { ids }, _)
@@ -651,8 +664,8 @@ pub(super) fn answer(approval: &Approval) -> Value {
     };
     let mut answer = json!({"approval_id": approval.id});
     match &approval.result {
-        Some(result) if approval.state == ApprovalState::Done => answer["result"] = result.clone(),
-        Some(error) => answer["error"] = error.clone(),
+        Some(error) if approval.state == ApprovalState::Failed => answer["error"] = error.clone(),
+        Some(result) => answer["result"] = result.clone(),
         None => {}
     }
     if approval.state == ApprovalState::Pending {

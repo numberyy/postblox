@@ -14,6 +14,11 @@
 #: [tui]
 #: theme = "dark"
 
+# Seconds in which you can stop a message before it goes out: 0 to 30. With 0, it
+# goes out at once.
+#: [sending]
+#: undo_seconds = 10
+
 # Limits for agents. Rules for agents are set in the TUI.
 #: [agents]
 # Messages that agents can send in 24 hours without your approval, when a rule

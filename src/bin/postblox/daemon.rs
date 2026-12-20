@@ -70,6 +70,7 @@ async fn serve(background: bool) -> anyhow::Result<()> {
         imap: Arc::new(LiveConnector),
         smtp: Arc::new(LiveSubmitter),
         sync: Default::default(),
+        undo_time: Duration::from_secs(config.sending.undo_seconds.into()),
         agents: config.agents,
     })
     .await?;

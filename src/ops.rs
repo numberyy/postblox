@@ -249,6 +249,14 @@ pub enum Op {
     #[serde(rename = "message.change")]
     Change(Change),
 
+    /// Stop a message that did not go out yet. It is a draft again. Answer:
+    /// nothing.
+    #[serde(rename = "send.stop")]
+    SendStop {
+        /// The draft of the message.
+        draft_id: DraftId,
+    },
+
     /// List accounts and folders for an agent.
     #[serde(rename = "mail.accounts")]
     MailAccounts {},
@@ -557,15 +565,18 @@ impl Preview {
     /// The change in one line.
     pub fn title(&self) -> String {
         match self {
-            Self::Send { to, subject, .. } => {
-                format!("send to {}: {}", to.join(", "), subject_or_none(subject))
-            }
+            Self::Send { to, subject, .. } => send_title(to, subject),
             Self::Messages { what, messages, .. } => match messages.as_slice() {
                 [(_, subject)] => format!("{what}: {}", subject_or_none(subject)),
                 messages => format!("{what}: {} messages", messages.len()),
             },
         }
     }
+}
+
+/// A send in one line.
+pub(crate) fn send_title(to: &[String], subject: &str) -> String {
+    format!("send to {}: {}", to.join(", "), subject_or_none(subject))
 }
 
 fn subject_or_none(subject: &str) -> &str {

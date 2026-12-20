@@ -176,7 +176,7 @@ pub(super) const TABLE: &[Entry] = &[
     entry(PreviousConversation, &["p"], "previous conversation", &[Reader], ""),
     entry(NextMessage, &["J"], "next message of the conversation", &[Reader], ""),
     entry(PreviousMessage, &["K"], "previous message of the conversation", &[Reader], ""),
-    entry(Undo, &["z"], "undo the last change of mail", ALL, ""),
+    entry(Undo, &["z"], "stop the last message, or undo the last change of mail", ALL, ""),
     entry(Compose, &["c"], "write a message", ALL, "write"),
     entry(Search, &["/"], "search", ALL, "search"),
     entry(Goto, &["g"], "go to a folder or a page", ALL, "go to"),
@@ -205,6 +205,7 @@ pub(super) const TABLE: &[Entry] = &[
     entry(RemoveFile, &["ctrl-r"], "remove a file", &[Composer], ""),
     entry(ChangeSender, &["ctrl-f"], "send from another account", &[Composer], ""),
     entry(ExternalEditor, &["ctrl-e"], "write the text in $EDITOR", &[Composer], ""),
+    entry(Undo, &["ctrl-z"], "stop the last message", &[Composer], ""),
     entry(Commands, &["ctrl-p"], "find a command by name", &[Composer], "commands"),
 ];
 

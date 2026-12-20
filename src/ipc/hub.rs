@@ -34,6 +34,9 @@ pub enum Topic {
     /// A request of an agent was decided, or ended.
     #[serde(rename = "approval.decided")]
     ApprovalDecided,
+    /// A message goes out soon, and the person can still stop it.
+    #[serde(rename = "send.held")]
+    SendHeld,
     /// The listener was too slow and missed events. It must load everything
     /// again.
     #[serde(rename = "lagged")]
