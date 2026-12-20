@@ -43,6 +43,9 @@ used. You get an answer within 7 days. Only the newest version gets corrections.
 - **Some hidden text stays.** postblox does not draw HTML. It does not find text
   that a style sheet, a color or a position hides, so an agent can see text that
   a browser does not show.
+- **A hidden message can show in other mail.** A rule such as `deny read with
+  ADDRESS` hides messages, not facts. A reply from another person can quote the
+  text, and the number of messages in a folder still counts the hidden ones.
 - **An agent can be fooled.** Text in a mail, or in a picture that came with it,
   can still convince a model to write a bad draft. Read the approval before you
   press `y`: it shows the links and warns about new recipients.

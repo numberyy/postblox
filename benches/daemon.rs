@@ -6,10 +6,12 @@ use std::sync::Arc;
 use criterion::{criterion_group, criterion_main, Criterion};
 use postblox::config::AgentsConfig;
 use postblox::daemon::{Daemon, Services};
-use postblox::db::{self, accounts::NewAccount, folders::NewFolder, messages::NewMessage};
+use postblox::db::{
+    self, accounts::NewAccount, folders::NewFolder, messages::NewMessage, rules::NewRule,
+};
 use postblox::imap::fake::FakeServer;
 use postblox::ipc::{self, Client, Hub};
-use postblox::models::{AuthKind, FolderRole, TransportSecurity};
+use postblox::models::{Action, AuthKind, Effect, FolderRole, TransportSecurity};
 use postblox::oauth::google::GoogleOAuthHttpClient;
 use postblox::ops::{Op, Role};
 use postblox::secrets::file::FileSecretStore;
@@ -85,7 +87,8 @@ async fn fill(pool: &SqlitePool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn start(directory: &std::path::Path) -> anyhow::Result<(Client, Client, ipc::Server)> {
+/// The person, an agent, and an agent that can see no message.
+async fn start(directory: &std::path::Path) -> anyhow::Result<([Client; 3], ipc::Server)> {
     let (database, socket) = (directory.join("x.db"), directory.join("x.sock"));
     let pool = db::connect(&database).await?;
     fill(&pool).await?;
@@ -106,13 +109,23 @@ async fn start(directory: &std::path::Path) -> anyhow::Result<(Client, Client, i
     let server = ipc::listen(&socket, daemon, hub).await?;
     let (owner, _) = Client::connect(&socket, Role::Owner, "bench").await?;
     let (agent, _) = Client::connect(&socket, Role::Agent, "bench").await?;
-    Ok((owner, agent, server))
+    let (blind, _) = Client::connect(&socket, Role::Agent, "blind").await?;
+    let rule = NewRule {
+        agent: Some("blind".into()),
+        account_id: None,
+        action: Action::Read,
+        effect: Effect::Deny,
+        addresses: Some("*@example.com".into()),
+        subject: None,
+    };
+    let _: Value = owner.call(&Op::RuleCreate { rule }).await?;
+    Ok(([owner, agent, blind], server))
 }
 
 fn bench_requests(c: &mut Criterion) {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let directory = tempfile::tempdir().expect("a directory");
-    let (owner, agent, _server) = runtime
+    let ([owner, agent, blind], _server) = runtime
         .block_on(start(directory.path()))
         .expect("a daemon with mail");
     let list = |offset| Op::ConversationList {
@@ -138,6 +151,7 @@ fn bench_requests(c: &mut Criterion) {
             search("from:person7 budget"),
         ),
         ("search nothing", &agent, search("zebra")),
+        ("search where a rule hides all", &blind, search("invoice")),
     ] {
         c.bench_function(name, |b| {
             b.iter(|| {

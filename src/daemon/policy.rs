@@ -2,10 +2,16 @@
 
 use crate::models::{AccountId, Action, Effect, Rule};
 
+fn is_for(rule: &Rule, agent: &str) -> bool {
+    let name = rule.agent.as_ref();
+    name.is_none_or(|name| name.eq_ignore_ascii_case(agent))
+}
+
 /// The effect of an action on one account. For a send, every recipient is
 /// checked on its own and the strictest result counts. `deny` beats `ask`,
 /// and `ask` beats `allow`. Without a rule, reading and drafting are
-/// allowed, and everything else needs a person.
+/// allowed, and everything else needs a person. What hides only a part of the
+/// mail is left to [`is_hidden`].
 pub(super) fn decide(
     rules: &[Rule],
     agent: &str,
@@ -18,10 +24,8 @@ pub(super) fn decide(
         .filter(|rule| {
             rule.action == action
                 && rule.account_id.is_none_or(|id| id == account)
-                && rule
-                    .agent
-                    .as_ref()
-                    .is_none_or(|name| name.eq_ignore_ascii_case(agent))
+                && rule.subject.is_none()
+                && is_for(rule, agent)
         })
         .collect();
     let default = match action {
@@ -31,11 +35,9 @@ pub(super) fn decide(
     let effect = |address: Option<&str>| {
         relevant
             .iter()
-            .filter(|rule| match (&rule.recipients, address) {
+            .filter(|rule| match (&rule.addresses, address) {
                 (None, _) => true,
-                (Some(patterns), Some(address)) => {
-                    patterns.split(',').any(|pattern| matches(pattern, address))
-                }
+                (Some(patterns), Some(address)) => matches_one(patterns, address),
                 (Some(_), None) => false,
             })
             .map(|rule| rule.effect)
@@ -47,6 +49,34 @@ pub(super) fn decide(
         .map(|address| effect(Some(address)))
         .max_by_key(strictness)
         .unwrap_or_else(|| effect(None))
+}
+
+/// The rules that hide mail from an agent.
+pub(super) fn hiding(mut rules: Vec<Rule>, agent: &str) -> Vec<Rule> {
+    rules.retain(|rule| {
+        (rule.action, rule.effect) == (Action::Read, Effect::Deny) && is_for(rule, agent)
+    });
+    rules
+}
+
+/// Whether one of these rules hides mail with these people and this subject.
+/// Without both, it is about the account as a whole.
+pub(super) fn is_hidden(
+    rules: &[Rule],
+    account: AccountId,
+    people: &[&str],
+    subject: Option<&str>,
+) -> bool {
+    let has_people = |patterns: &String| people.iter().any(|one| matches_one(patterns, one));
+    let has_subject = |part: &String| {
+        let subject = subject.map(str::to_lowercase);
+        subject.is_some_and(|subject| subject.contains(&part.trim().to_lowercase()))
+    };
+    rules.iter().any(|rule| {
+        rule.account_id.is_none_or(|id| id == account)
+            && rule.addresses.as_ref().is_none_or(has_people)
+            && rule.subject.as_ref().is_none_or(has_subject)
+    })
 }
 
 fn strictness(effect: &Effect) -> u8 {
@@ -63,6 +93,10 @@ pub(super) fn strictest(effects: impl IntoIterator<Item = Effect>) -> Effect {
         .into_iter()
         .max_by_key(strictness)
         .unwrap_or(Effect::Deny)
+}
+
+fn matches_one(patterns: &str, address: &str) -> bool {
+    patterns.split(',').any(|pattern| matches(pattern, address))
 }
 
 /// Compare an address with a pattern. `*` stands for any text.
@@ -101,7 +135,8 @@ mod tests {
             account_id: None,
             action,
             effect,
-            recipients: None,
+            addresses: None,
+            subject: None,
             created_at: chrono::Utc::now(),
         }
     }
@@ -152,7 +187,7 @@ mod tests {
     fn test_decide_send_checks_every_recipient() {
         let account = AccountId::new();
         let with = |effect, pattern: &str| Rule {
-            recipients: Some(pattern.into()),
+            addresses: Some(pattern.into()),
             ..rule(Action::Send, effect)
         };
         let rules = [
@@ -169,6 +204,50 @@ mod tests {
         let send = |to: &[&str]| decide(&rules, "a", Action::Send, account, &strings(to));
         assert_eq!(send(&["ann@example.com", "x@example.org"]), Effect::Allow);
         assert_eq!(send(&["ann@example.com", "bob@example.com"]), Effect::Ask);
+    }
+
+    #[test]
+    fn test_is_hidden_needs_every_part_of_one_rule() {
+        let (mine, other) = (AccountId::new(), AccountId::new());
+        let hide = |agent: Option<&str>, with: Option<&str>, subject: Option<&str>| Rule {
+            agent: agent.map(str::to_string),
+            addresses: with.map(str::to_string),
+            subject: subject.map(str::to_string),
+            ..rule(Action::Read, Effect::Deny)
+        };
+        let check = |rule: &Rule, account, people: &[&str], subject: &str| {
+            let rules = hiding(vec![rule.clone()], "codex");
+            is_hidden(&rules, account, people, Some(subject))
+        };
+        let bank = hide(None, Some("*@bank.example,x@y.example"), None);
+        assert!(check(&bank, mine, &["me@a.example", "IT@BANK.example"], ""));
+        assert!(check(&bank, mine, &["x@y.example"], ""));
+        assert!(!check(&bank, mine, &["me@a.example"], "bank.example"));
+        assert!(!check(&bank, mine, &[], ""));
+
+        let subject = hide(None, None, Some("GEHÄLTER 2026"));
+        assert!(check(&subject, mine, &[], "Re: Gehälter 2026, final"));
+        assert!(!check(&subject, mine, &[], "Gehälter"));
+
+        let both = hide(Some("Codex"), Some("*@bank.example"), Some("card"));
+        assert!(check(&both, mine, &["a@bank.example"], "Your card"));
+        assert!(!check(&both, mine, &["a@bank.example"], "News"));
+        assert!(!check(&both, mine, &["a@shop.example"], "Your card"));
+        assert!(hiding(vec![both], "claude-code").is_empty());
+
+        let account = Rule {
+            account_id: Some(mine),
+            ..hide(None, None, None)
+        };
+        assert!(is_hidden(std::slice::from_ref(&account), mine, &[], None));
+        assert!(!is_hidden(&[account], other, &[], None));
+        for part in [bank, subject] {
+            assert!(!is_hidden(std::slice::from_ref(&part), mine, &[], None));
+            let effect = decide(&[part], "codex", Action::Read, mine, &[]);
+            assert_eq!(effect, Effect::Allow);
+        }
+        let allowed = rule(Action::Read, Effect::Allow);
+        assert!(hiding(vec![allowed], "codex").is_empty());
     }
 
     #[test]

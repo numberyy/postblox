@@ -165,8 +165,10 @@ impl Daemon {
         account: Option<&str>,
     ) -> Result<Vec<DraftView>, RpcError> {
         let mut views = Vec::new();
+        let sight = self.sight(caller).await?;
         for account in self.accounts(caller, account).await? {
-            for draft in db::drafts::list_by_account(&self.pool, account.id).await? {
+            let drafts = db::drafts::list_by_account(&self.pool, account.id).await?;
+            for draft in drafts.into_iter().filter(|draft| sight.sees_draft(draft)) {
                 views.push(self.draft_view(draft).await?);
             }
         }
@@ -185,14 +187,9 @@ impl Daemon {
         id: DraftId,
     ) -> Result<Draft, RpcError> {
         let draft = db::drafts::get(&self.pool, id).await?.ok_or_else(gone)?;
-        let accounts = self.accounts(caller, None).await?;
-        if accounts
-            .iter()
-            .any(|account| account.id == draft.account_id)
-        {
-            Ok(draft)
-        } else {
-            Err(gone())
+        match self.sight(caller).await?.sees_draft(&draft) {
+            true => Ok(draft),
+            false => Err(gone()),
         }
     }
 

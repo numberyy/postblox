@@ -9,8 +9,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{changes, is_visible, policy, reply, Daemon};
-use crate::db::{self, search::Query, sql_query};
+use super::sight::Sight;
+use super::{changes, policy, reply, Daemon};
+use crate::db::search::{Query, SearchHit, MAX_HITS};
+use crate::db::{self, sql_query};
 use crate::ipc::{Caller, RpcError, Topic};
 use crate::mail::links::{self, Link};
 use crate::mail::reply_extract::extract_reply;
@@ -22,6 +24,9 @@ use crate::ops::{DraftView, Op};
 
 /// Most rows of one search.
 const MAX_ROWS: i64 = 100;
+
+/// Hits that a search compares with the rules before it reads all of them.
+pub(super) const FIRST_CHECKED: i64 = 200;
 
 /// Most messages of one read.
 const MAX_MESSAGES: usize = 50;
@@ -161,7 +166,7 @@ impl Daemon {
     ) -> Result<Value, RpcError> {
         let caller = &Caller::Agent(agent.to_string());
         match op {
-            Op::MailAccounts {} => self.accounts_for_agent(agent).await,
+            Op::MailAccounts {} => self.accounts_for_agent(caller, agent).await,
             Op::MailSearch {
                 query,
                 account,
@@ -216,14 +221,14 @@ impl Daemon {
                 self.wait_for_approval(agent, id, wait_seconds).await
             }
             Op::SqlQuery { sql, limit } => {
-                self.check_sql(agent).await?;
+                self.check_sql(caller).await?;
                 let limit = limit.unwrap_or(sql_query::DEFAULT_ROWS);
                 let rows = sql_query::query(&self.read_pool, &sql, limit).await;
                 let rows = rows.map_err(|error| RpcError::bad_args(error.to_string()))?;
                 Ok(json!({"items": rows}))
             }
             Op::SqlSchema {} => {
-                self.check_sql(agent).await?;
+                self.check_sql(caller).await?;
                 let rows = sql_query::schema(&self.read_pool).await;
                 Ok(json!({"items": rows.map_err(RpcError::internal)?}))
             }
@@ -231,13 +236,10 @@ impl Daemon {
         }
     }
 
-    async fn accounts_for_agent(&self, agent: &str) -> Result<Value, RpcError> {
+    async fn accounts_for_agent(&self, caller: &Caller, agent: &str) -> Result<Value, RpcError> {
         let rules = db::rules::list(&self.pool).await?;
         let mut rows = Vec::new();
-        for account in db::accounts::list(&self.pool).await? {
-            if !is_visible(&rules, agent, account.id) {
-                continue;
-            }
+        for account in self.accounts(caller, None).await? {
             let folders = self
                 .folders(std::slice::from_ref(&account))
                 .await?
@@ -314,7 +316,14 @@ impl Daemon {
         let mut query = Query::parse(query).map_err(RpcError::bad_args)?;
         query.accounts = Some(accounts.iter().map(|account| account.id).collect());
         let limit = limit.clamp(1, MAX_ROWS);
-        let mut hits = db::search::search(&self.pool, &query, limit + 1, offset).await?;
+        let sight = self.sight(caller).await?;
+        let (mut hits, is_complete) = match sight.has_gaps() {
+            true => self.visible_hits(&sight, &query, limit + 1, offset).await?,
+            false => {
+                let hits = db::search::search(&self.pool, &query, limit + 1, offset).await?;
+                (hits, true)
+            }
+        };
         let has_more = hits.len() as i64 > limit;
         hits.truncate(limit as usize);
 
@@ -354,8 +363,38 @@ impl Daemon {
         let mut answer = json!({"items": rows});
         if has_more {
             answer["next_offset"] = json!(offset.max(0) + limit);
+        } else if !is_complete {
+            answer["incomplete"] = json!("too much mail matches; use a narrower query");
         }
         Ok(answer)
+    }
+
+    /// Search where a rule hides some mail. Offsets count only what the agent
+    /// sees. Otherwise a gap would tell it which words the hidden mail has.
+    /// Returns also whether all mail was checked that matters.
+    async fn visible_hits(
+        &self,
+        sight: &Sight,
+        query: &Query,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<SearchHit>, bool), RpcError> {
+        let wanted = offset.max(0).saturating_add(limit);
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut is_complete = false;
+        // Mostly the first part is enough. Each part costs a complete search,
+        // so there are only two.
+        for (start, count) in [(0, FIRST_CHECKED), (FIRST_CHECKED, MAX_HITS)] {
+            let page = db::search::search(&self.pool, query, count, start).await?;
+            is_complete = (page.len() as i64) < count;
+            hits.extend(page.into_iter().filter(|hit| sight.sees(&hit.message)));
+            is_complete |= hits.len() as i64 >= wanted;
+            if is_complete {
+                break;
+            }
+        }
+        let shown = hits.into_iter().skip(offset.max(0) as usize);
+        Ok((shown.take(limit as usize).collect(), is_complete))
     }
 
     async fn read_for_agent(
@@ -372,8 +411,8 @@ impl Daemon {
                 "name 1 to {MAX_MESSAGES} messages"
             )));
         }
-        let accounts = self.accounts(caller, None).await?;
-        let emails = emails(&accounts);
+        let sight = self.sight(caller).await?;
+        let emails = emails(&sight.accounts);
         let mut messages: Vec<(Message, bool)> = Vec::new();
         let mut left_out = 0;
         for id in ids {
@@ -381,12 +420,13 @@ impl Daemon {
                 continue;
             }
             let message = self.message(id).await?;
-            if !emails.contains_key(&message.head.account_id) {
+            if !sight.sees(&message.head) {
                 return Err(RpcError::not_found("the message does not exist"));
             }
             match message.head.thread_id.filter(|_| with_thread) {
                 Some(thread) => {
-                    let thread = db::messages::list_by_thread(&self.pool, thread).await?;
+                    let mut thread = db::messages::list_by_thread(&self.pool, thread).await?;
+                    thread.retain(|message| sight.sees(&message.head));
                     let asked = thread.iter().position(|message| message.head.id == id);
                     let newest = thread.len().saturating_sub(MAX_MESSAGES);
                     let start = newest.min(asked.unwrap_or(newest));
@@ -463,9 +503,10 @@ impl Daemon {
         id: MessageId,
     ) -> Result<Account, RpcError> {
         let message = self.message(id).await?;
-        let accounts = self.accounts(caller, None).await?;
+        let sight = self.sight(caller).await?;
+        let is_visible = sight.sees(&message.head);
+        let mut accounts = sight.accounts.into_iter().filter(|_| is_visible);
         let account = accounts
-            .into_iter()
             .find(|account| account.id == message.head.account_id)
             .ok_or_else(|| RpcError::not_found("the message does not exist"))?;
         if matches!(caller, Caller::Agent(_))
@@ -477,24 +518,18 @@ impl Daemon {
         Ok(account)
     }
 
-    /// SQL sees every account, so a rule that hides one closes it.
-    async fn check_sql(&self, agent: &str) -> Result<(), RpcError> {
+    /// SQL sees all mail, so a rule that hides some of it closes it.
+    async fn check_sql(&self, caller: &Caller) -> Result<(), RpcError> {
         if self.agents.screen_new_senders {
             return Err(RpcError::denied(
                 "SQL is off because new senders are screened",
             ));
         }
-        let rules = db::rules::list(&self.pool).await?;
-        let accounts = db::accounts::list(&self.pool).await?;
-        if accounts
-            .iter()
-            .all(|account| is_visible(&rules, agent, account.id))
-        {
-            Ok(())
-        } else {
-            Err(RpcError::denied(
-                "SQL is off because a rule hides an account",
-            ))
+        match self.sight(caller).await?.is_limited() {
+            true => Err(RpcError::denied(
+                "SQL is off because a rule hides some mail",
+            )),
+            false => Ok(()),
         }
     }
 

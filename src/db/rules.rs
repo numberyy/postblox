@@ -20,9 +20,12 @@ pub struct NewRule {
     pub action: Action,
     /// What happens then.
     pub effect: Effect,
-    /// Address patterns with commas between them, for [`Action::Send`].
+    /// As in [`Rule::addresses`].
     #[serde(default)]
-    pub recipients: Option<String>,
+    pub addresses: Option<String>,
+    /// As in [`Rule::subject`].
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 impl NewRule {
@@ -35,22 +38,29 @@ impl NewRule {
         if matches!(self.action, Action::Read | Action::Draft) && self.effect == Effect::Ask {
             return Err("reading and drafting can be allowed or denied, not asked for");
         }
-        let is_pattern = |text: &str| text.contains(['@', '*']);
-        match &self.recipients {
-            Some(_) if self.action != Action::Send => {
-                Err("only a rule for 'send' can have recipients")
-            }
-            Some(patterns) if !patterns.split(',').all(is_pattern) => {
-                Err("write an address, or a pattern such as *@example.com")
-            }
-            _ => Ok(()),
+        let can_hide = (self.action, self.effect) == (Action::Read, Effect::Deny);
+        if self.addresses.is_some() && !can_hide && self.action != Action::Send {
+            return Err("only 'send' and 'deny read' can name addresses");
         }
+        if self.subject.is_some() && !can_hide {
+            return Err("only 'deny read' can name a subject");
+        }
+        let is_pattern = |text: &str| text.contains(['@', '*']);
+        let mut patterns = self.addresses.iter().flat_map(|list| list.split(','));
+        if !patterns.all(is_pattern) {
+            return Err("write an address, or a pattern such as *@example.com");
+        }
+        let is_empty = |text: &String| text.trim().is_empty() || text.contains('"');
+        if self.subject.as_ref().is_some_and(is_empty) {
+            return Err("write a part of the subject, without quotation marks in it");
+        }
+        Ok(())
     }
 }
 
 macro_rules! cols {
     () => {
-        "id, agent, account_id, action, effect, recipients, created_at"
+        "id, agent, account_id, action, effect, addresses, subject, created_at"
     };
 }
 
@@ -61,8 +71,8 @@ macro_rules! cols {
 /// Returns [`DbError::Sqlx`] if the insert fails.
 pub async fn create(pool: &SqlitePool, new: &NewRule) -> Result<Rule, DbError> {
     let q = concat!(
-        "INSERT INTO rules (id, agent, account_id, action, effect, recipients) \
-         VALUES (?,?,?,?,?,?) RETURNING ",
+        "INSERT INTO rules (id, agent, account_id, action, effect, addresses, subject) \
+         VALUES (?,?,?,?,?,?,?) RETURNING ",
         cols!()
     );
     Ok(sqlx::query_as(q)
@@ -71,7 +81,8 @@ pub async fn create(pool: &SqlitePool, new: &NewRule) -> Result<Rule, DbError> {
         .bind(new.account_id)
         .bind(new.action)
         .bind(new.effect)
-        .bind(&new.recipients)
+        .bind(&new.addresses)
+        .bind(&new.subject)
         .fetch_one(pool)
         .await?)
 }
@@ -106,14 +117,19 @@ mod tests {
 
     #[test]
     fn test_check_refuses_rules_without_a_meaning() {
-        let check = |action, effect, recipients: Option<&str>| {
-            let recipients = recipients.map(str::to_string);
+        let rule = |action, effect| NewRule {
+            agent: None,
+            account_id: None,
+            action,
+            effect,
+            addresses: None,
+            subject: None,
+        };
+        let check = |action, effect, addresses: Option<&str>| {
+            let addresses = addresses.map(str::to_string);
             let rule = NewRule {
-                agent: None,
-                account_id: None,
-                action,
-                effect,
-                recipients,
+                addresses,
+                ..rule(action, effect)
             };
             rule.check().is_ok()
         };
@@ -131,6 +147,22 @@ mod tests {
             Effect::Allow,
             Some("ann@example.com,")
         ));
+        assert!(check(Action::Read, Effect::Deny, Some("*@x")));
+        assert!(!check(Action::Read, Effect::Allow, Some("*@x")));
+
+        let check = |action, effect, subject: &str| {
+            let subject = Some(subject.to_string());
+            let rule = NewRule {
+                subject,
+                ..rule(action, effect)
+            };
+            rule.check().is_ok()
+        };
+        assert!(check(Action::Read, Effect::Deny, "salary review"));
+        assert!(!check(Action::Read, Effect::Deny, " "));
+        assert!(!check(Action::Read, Effect::Deny, "a \"b\""));
+        assert!(!check(Action::Read, Effect::Allow, "x"));
+        assert!(!check(Action::Send, Effect::Deny, "x"));
     }
 
     #[tokio::test]
@@ -142,7 +174,8 @@ mod tests {
             account_id: None,
             action: Action::Send,
             effect: Effect::Allow,
-            recipients: Some("*@example.com".into()),
+            addresses: Some("*@example.com".into()),
+            subject: None,
         };
         let general = create(&pool, &new).await.unwrap();
         new.account_id = Some(account);

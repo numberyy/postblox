@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 
+use super::agent::FIRST_CHECKED;
 use super::{Daemon, Services};
 use crate::auth::MailCredential;
 use crate::config::AgentsConfig;
@@ -271,13 +272,14 @@ impl Lab {
         hits.first().expect("the message exists").message.id
     }
 
-    async fn rule(&self, action: Action, effect: Effect, recipients: Option<&str>) {
+    async fn rule(&self, action: Action, effect: Effect, addresses: Option<&str>) {
         let rule = NewRule {
             agent: None,
             account_id: None,
             action,
             effect,
-            recipients: recipients.map(str::to_string),
+            addresses: addresses.map(str::to_string),
+            subject: None,
         };
         let _: Value = self.owner(Op::RuleCreate { rule }).await.unwrap();
     }
@@ -396,8 +398,11 @@ async fn test_agent_can_not_use_the_operations_of_the_person() {
         assert!(!lab.daemon.may_hear(&lab.agent, topic, &Value::Null).await);
         assert!(lab.daemon.may_hear(&lab.owner, topic, &Value::Null).await);
     }
-    let account = lab.add_account(ME, "pass").await.unwrap();
-    let event = json!({"account_id": account.id});
+    lab.server
+        .change(|s| s.deliver("INBOX", mail("one", "", "x").as_str()));
+    lab.add_account(ME, "pass").await.unwrap();
+    lab.sync().await;
+    let event = json!({"message_id": lab.id("one").await});
     let (daemon, topic) = (&lab.daemon, Topic::MailNew);
     let nobody = Session::new();
     assert!(!daemon.may_hear(&nobody, topic, &Value::Null).await);
@@ -1050,6 +1055,177 @@ async fn test_denied_reading_hides_the_account() {
         },
     ] {
         assert_eq!(code(lab.agent(op).await), ErrorCode::Denied);
+    }
+}
+
+fn search(query: &str, limit: i64, offset: i64) -> Op {
+    Op::MailSearch {
+        query: query.into(),
+        account: None,
+        limit,
+        offset,
+    }
+}
+
+/// A conversation with three messages. The one in the middle is for the
+/// bank.
+async fn lab_with_a_secret() -> Lab {
+    let secret = format!(
+        "Message-ID: <two>\r\nFrom: Bo <bo@example.com>\r\nTo: {ME}\r\nCc: card@bank.example\r\n\
+         Subject: Re: one\r\nIn-Reply-To: <one>\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nthe pin is walrus\r\n\
+         --b\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nx\r\n--b--\r\n"
+    );
+    let last = "In-Reply-To: <two>\r\nReferences: <one> <two>\r\n";
+    Lab::new(&[mail("one", "", "x"), secret, mail("three", last, "y")]).await
+}
+
+#[tokio::test]
+async fn test_hidden_message_does_not_exist_for_an_agent() {
+    let lab = lab_with_a_secret().await;
+    let secret = lab.find("walrus").await.remove(0).message.id;
+    let file = {
+        let view: MessageView = lab.owner(Op::MessageGet { id: secret }).await.unwrap();
+        view.attachments[0].id
+    };
+    let mine = lab.draft(&lab.owner, "card@bank.example").await;
+    let own = lab.draft(&lab.agent, "card@bank.example").await;
+    let rule = NewRule {
+        agent: Some("codex".into()),
+        account_id: None,
+        action: Action::Read,
+        effect: Effect::Deny,
+        addresses: Some("*@BANK.example".into()),
+        subject: None,
+    };
+    let read = |id, thread| Op::MailRead {
+        ids: vec![id],
+        thread,
+        offset: 0,
+        limit: 100,
+        links: false,
+    };
+    let reply = |kind| Op::DraftCreate {
+        account: None,
+        reply: Some(ReplySource {
+            message_id: secret,
+            kind,
+            include_original: true,
+        }),
+        content: patch("x@example.com", "x", "x"),
+    };
+    let hidden = [
+        read(secret, false),
+        read(secret, true),
+        reply(ReplyKind::Reply),
+        reply(ReplyKind::Forward),
+        archive(secret),
+        Op::AttachmentGet { id: file },
+        Op::DraftGet { id: mine },
+        send(mine),
+        Op::DraftUpdate {
+            id: own,
+            content: DraftPatch {
+                attachments: Some(vec![AttachmentSource::Id(file.0)]),
+                ..DraftPatch::default()
+            },
+        },
+    ];
+    assert!(lab.agent(read(secret, false)).await.is_ok());
+    assert!(lab.agent(Op::AttachmentGet { id: file }).await.is_ok());
+    let _: Value = lab.owner(Op::RuleCreate { rule }).await.unwrap();
+
+    for op in hidden {
+        let name = format!("{op:?}");
+        let error = lab.agent(op).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound, "{name}");
+        assert!(!error.message.contains("rule"), "{error}");
+    }
+    let event = json!({"message_id": secret});
+    assert!(
+        !lab.daemon
+            .may_hear(&lab.agent, Topic::MailNew, &event)
+            .await
+    );
+    assert!(
+        lab.daemon
+            .may_hear(&lab.owner, Topic::MailNew, &event)
+            .await
+    );
+    assert_eq!(code(lab.agent(Op::SqlSchema {}).await), ErrorCode::Denied);
+
+    let empty = lab.agent(search("walrus", 10, 0)).await.unwrap();
+    assert_eq!(empty, json!({"items": []}));
+    let thread = lab.agent(read(lab.id("three").await, true)).await.unwrap();
+    let subjects = |answer: &Value| -> Vec<String> {
+        let items = answer["items"].as_array().unwrap().iter();
+        items
+            .map(|row| row["subject"].as_str().unwrap().into())
+            .collect()
+    };
+    assert_eq!(subjects(&thread), ["one", "three"]);
+    assert_eq!(thread.get("messages_left_out"), None);
+
+    let drafts = lab.agent(Op::DraftList { account: None }).await.unwrap();
+    assert!(drafts.to_string().contains(&own.to_string()));
+    assert!(!drafts.to_string().contains(&mine.to_string()));
+    assert!(lab.agent(Op::DraftGet { id: own }).await.is_ok());
+    assert_eq!(lab.find("walrus").await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_search_over_hidden_mail_has_no_gaps() {
+    let subjects = ["a", "salary 1", "b", "SALARY 2", "salary 3", "c", "d"];
+    let mails: Vec<String> = subjects.iter().map(|id| mail(id, "", "word")).collect();
+    let lab = Lab::new(&mails).await;
+    let rule = NewRule {
+        agent: None,
+        account_id: None,
+        action: Action::Read,
+        effect: Effect::Deny,
+        addresses: None,
+        subject: Some("Salary".into()),
+    };
+    let _: Value = lab.owner(Op::RuleCreate { rule }).await.unwrap();
+
+    let all = lab.agent(search("word", 10, 0)).await.unwrap();
+    let all = all["items"].as_array().unwrap();
+    assert_eq!(all.len(), 4);
+    let mut offset = 0;
+    for row in all {
+        let page = lab.agent(search("word", 1, offset)).await.unwrap();
+        assert_eq!(page["items"], json!([row]));
+        offset += 1;
+        let next = (offset < 4).then(|| json!(offset));
+        assert_eq!(page.get("next_offset"), next.as_ref());
+    }
+    let none = lab.agent(search("salary", 1, 0)).await.unwrap();
+    assert_eq!(none, json!({"items": []}));
+}
+
+#[tokio::test]
+async fn test_search_finds_what_is_older_than_much_hidden_mail() {
+    let hidden = (0..FIRST_CHECKED + 5).map(|number| mail(&format!("salary {number}"), "", "word"));
+    let mails: Vec<String> = ["a", "b"]
+        .map(|id| mail(id, "", "word"))
+        .into_iter()
+        .chain(hidden)
+        .collect();
+    let lab = Lab::new(&mails).await;
+    let rule = NewRule {
+        agent: None,
+        account_id: None,
+        action: Action::Read,
+        effect: Effect::Deny,
+        addresses: None,
+        subject: Some("salary".into()),
+    };
+    let _: Value = lab.owner(Op::RuleCreate { rule }).await.unwrap();
+    for (offset, next) in [(0, Some(json!(1))), (1, None)] {
+        let page = lab.agent(search("word", 1, offset)).await.unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page.get("next_offset"), next.as_ref());
     }
 }
 

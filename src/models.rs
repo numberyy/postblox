@@ -696,8 +696,12 @@ pub struct Rule {
     pub action: Action,
     /// What happens then.
     pub effect: Effect,
-    /// Address pattern such as `*@example.com`, for [`Action::Send`].
-    pub recipients: Option<String>,
+    /// Address patterns such as `*@example.com`, with commas between them:
+    /// the recipients for [`Action::Send`], and everybody that a message
+    /// names for [`Action::Read`].
+    pub addresses: Option<String>,
+    /// A part of the subject, for [`Action::Read`].
+    pub subject: Option<String>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
 }
