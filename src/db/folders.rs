@@ -27,9 +27,13 @@ pub struct NewFolder {
     pub selectable: bool,
 }
 
-const SELECT: &str = "\
+macro_rules! cols {
+    () => {
+        "\
     id, account_id, name, delimiter, role, uid_validity, uid_next, last_seen_uid, \
-    selectable, created_at";
+    selectable, created_at"
+    };
+}
 
 /// Insert a folder row and return the persisted record.
 ///
@@ -40,11 +44,12 @@ const SELECT: &str = "\
 /// `(account_id, name)`, but also any other SQLite error.
 pub async fn create(pool: &SqlitePool, new: &NewFolder) -> Result<Folder, DbError> {
     let id = FolderId::new();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO folders (id, account_id, name, delimiter, role, selectable) \
-         VALUES (?,?,?,?,?,?) RETURNING {SELECT}"
+         VALUES (?,?,?,?,?,?) RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(new.account_id)
         .bind(&new.name)
@@ -94,8 +99,12 @@ pub async fn list_by_account(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> Result<Vec<Folder>, DbError> {
-    let q = format!("SELECT {SELECT} FROM folders WHERE account_id = ? ORDER BY name");
-    Ok(sqlx::query_as(&q).bind(account_id).fetch_all(pool).await?)
+    let q = concat!(
+        "SELECT ",
+        cols!(),
+        " FROM folders WHERE account_id = ? ORDER BY name"
+    );
+    Ok(sqlx::query_as(q).bind(account_id).fetch_all(pool).await?)
 }
 
 /// Look up a folder by id; `Ok(None)` if missing.
@@ -105,8 +114,8 @@ pub async fn list_by_account(
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: FolderId) -> Result<Option<Folder>, DbError> {
-    let q = format!("SELECT {SELECT} FROM folders WHERE id = ?");
-    Ok(sqlx::query_as(&q).bind(id).fetch_optional(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM folders WHERE id = ?");
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
 /// Look up a folder by `(account_id, name)`; `Ok(None)` if missing.
@@ -120,8 +129,12 @@ pub async fn get_by_name(
     account_id: AccountId,
     name: &str,
 ) -> Result<Option<Folder>, DbError> {
-    let q = format!("SELECT {SELECT} FROM folders WHERE account_id = ? AND name = ?");
-    Ok(sqlx::query_as(&q)
+    let q = concat!(
+        "SELECT ",
+        cols!(),
+        " FROM folders WHERE account_id = ? AND name = ?"
+    );
+    Ok(sqlx::query_as(q)
         .bind(account_id)
         .bind(name)
         .fetch_optional(pool)

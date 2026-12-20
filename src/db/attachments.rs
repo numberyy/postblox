@@ -11,8 +11,12 @@ use sqlx::SqlitePool;
 use crate::db::DbError;
 use crate::models::{Attachment, AttachmentDisposition, AttachmentId, MessageId};
 
-const COLS: &str = "id, message_id, filename, content_type, content_id, size_bytes, \
-    disposition, storage_path, created_at";
+macro_rules! cols {
+    () => {
+        "id, message_id, filename, content_type, content_id, size_bytes, \
+    disposition, storage_path, created_at"
+    };
+}
 
 /// Input record for [`create`]: every column needed to insert a new
 /// row into the `attachments` table.
@@ -56,12 +60,14 @@ pub async fn create(pool: &SqlitePool, new: &NewAttachment) -> Result<Attachment
     .bind(&new.storage_path)
     .execute(pool)
     .await?;
-    Ok(
-        sqlx::query_as::<_, Attachment>(&format!("SELECT {COLS} FROM attachments WHERE id = ?"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as::<_, Attachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM attachments WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// List every attachment row for a message, oldest first.
@@ -74,8 +80,10 @@ pub async fn list_for_message(
     pool: &SqlitePool,
     message_id: MessageId,
 ) -> Result<Vec<Attachment>, DbError> {
-    Ok(sqlx::query_as::<_, Attachment>(&format!(
-        "SELECT {COLS} FROM attachments WHERE message_id = ? ORDER BY created_at"
+    Ok(sqlx::query_as::<_, Attachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM attachments WHERE message_id = ? ORDER BY created_at"
     ))
     .bind(message_id)
     .fetch_all(pool)
@@ -89,12 +97,14 @@ pub async fn list_for_message(
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: AttachmentId) -> Result<Option<Attachment>, DbError> {
-    Ok(
-        sqlx::query_as::<_, Attachment>(&format!("SELECT {COLS} FROM attachments WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as::<_, Attachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM attachments WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 #[cfg(test)]

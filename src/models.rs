@@ -96,7 +96,7 @@ macro_rules! entity_id {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 <Uuid as sqlx::Encode<sqlx::Sqlite>>::encode_by_ref(&self.0, buf)
             }
@@ -212,7 +212,7 @@ macro_rules! text_enum {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 <String as sqlx::Encode<sqlx::Sqlite>>::encode(self.as_str().to_string(), buf)
             }
@@ -404,7 +404,7 @@ macro_rules! json_string_array {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 let raw = serde_json::to_string(&self.0)?;
                 <String as sqlx::Encode<sqlx::Sqlite>>::encode(raw, buf)

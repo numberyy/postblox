@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -41,6 +41,10 @@ pub enum AttachmentError {
         /// Path that failed to resolve.
         path: PathBuf,
     },
+    /// The database is in memory and `POSTBLOX_ATTACHMENTS` is not set, so
+    /// there is no directory to write to.
+    #[error("no attachment directory: in-memory database and POSTBLOX_ATTACHMENTS is not set")]
+    NoStore,
     /// Underlying database error.
     #[error("db: {0}")]
     Db(#[from] DbError),
@@ -252,29 +256,24 @@ pub async fn export_attachment(
     })
 }
 
+/// Directory that holds attachment files: `POSTBLOX_ATTACHMENTS` when set,
+/// otherwise `attachments/` beside the database file.
+///
+/// An in-memory database has no directory of its own, so the caller must
+/// name one. Guessing the user's data directory here once filled it with
+/// files from test runs.
 async fn attachment_root(pool: &SqlitePool) -> Result<PathBuf, AttachmentError> {
     if let Some(path) = std::env::var_os("POSTBLOX_ATTACHMENTS").filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(path));
     }
-
-    let rows = sqlx::query("PRAGMA database_list")
-        .fetch_all(pool)
-        .await
-        .map_err(DbError::from)?;
-    for row in rows {
-        let name: String = row.try_get("name").map_err(DbError::from)?;
-        let file: String = row.try_get("file").map_err(DbError::from)?;
-        if name == "main" && !file.is_empty() {
-            if let Some(parent) = Path::new(&file).parent() {
-                return Ok(parent.join("attachments"));
-            }
-        }
-    }
-
-    if let Some(data_dir) = dirs::data_local_dir() {
-        Ok(data_dir.join("postblox").join("attachments"))
-    } else {
-        Ok(std::env::current_dir().map(|dir| dir.join("attachments"))?)
+    let (file,): (String,) =
+        sqlx::query_as("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(pool)
+            .await
+            .map_err(DbError::from)?;
+    match Path::new(&file).parent() {
+        Some(parent) if !file.is_empty() => Ok(parent.join("attachments")),
+        _ => Err(AttachmentError::NoStore),
     }
 }
 
@@ -520,8 +519,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_persist_parsed_for_message_saves_bytes_and_metadata() {
-        let pool = test_pool().await;
+    async fn test_persist_parsed_for_message_saves_bytes_beside_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect(&dir.path().join("postblox.db"))
+            .await
+            .unwrap();
         let message_id = message_id_for_test(&pool).await;
         let attachments = vec![ParsedAttachment {
             filename: "../unsafe/name.txt".into(),
@@ -537,12 +539,32 @@ mod tests {
 
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].filename, "name.txt");
+        assert!(Path::new(&stored[0].storage_path).starts_with(dir.path().join("attachments")));
         assert_eq!(
             tokio::fs::read_to_string(&stored[0].storage_path)
                 .await
                 .unwrap(),
             "safe text"
         );
+    }
+
+    #[tokio::test]
+    async fn test_persist_parsed_for_message_in_memory_database_returns_no_store() {
+        let pool = test_pool().await;
+        let message_id = message_id_for_test(&pool).await;
+        let attachments = vec![ParsedAttachment {
+            filename: "name.txt".into(),
+            content_type: "text/plain".into(),
+            data: b"text".to_vec(),
+            disposition: Disposition::Attachment,
+            content_id: None,
+        }];
+
+        let err = persist_parsed_for_message(&pool, message_id, &attachments)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AttachmentError::NoStore));
     }
 
     #[tokio::test]

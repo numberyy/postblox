@@ -41,10 +41,14 @@ pub struct NewAccount {
     pub smtp_starttls: bool,
 }
 
-const SELECT: &str = "\
+macro_rules! cols {
+    () => {
+        "\
     id, email, display_name, auth_kind, imap_host, imap_port, imap_use_tls, \
     smtp_host, smtp_port, smtp_use_tls, smtp_starttls, secret_ref, last_synced_at, \
-    sync_status, sync_error, created_at, updated_at";
+    sync_status, sync_error, created_at, updated_at"
+    };
+}
 
 /// Insert a new account row and return the persisted record.
 ///
@@ -55,13 +59,14 @@ const SELECT: &str = "\
 /// or IO error from the pool.
 pub async fn create(pool: &SqlitePool, new: &NewAccount) -> Result<Account, DbError> {
     let id = AccountId::new();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO accounts \
          (id, email, display_name, auth_kind, imap_host, imap_port, imap_use_tls, \
           smtp_host, smtp_port, smtp_use_tls, smtp_starttls) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING {SELECT}"
+         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(&new.email)
         .bind(&new.display_name)
@@ -83,8 +88,8 @@ pub async fn create(pool: &SqlitePool, new: &NewAccount) -> Result<Account, DbEr
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Account>, DbError> {
-    let q = format!("SELECT {SELECT} FROM accounts ORDER BY created_at");
-    Ok(sqlx::query_as(&q).fetch_all(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM accounts ORDER BY created_at");
+    Ok(sqlx::query_as(q).fetch_all(pool).await?)
 }
 
 /// Look up an account by id; `Ok(None)` if not present.
@@ -94,8 +99,8 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Account>, DbError> {
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: AccountId) -> Result<Option<Account>, DbError> {
-    let q = format!("SELECT {SELECT} FROM accounts WHERE id = ?");
-    Ok(sqlx::query_as(&q).bind(id).fetch_optional(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM accounts WHERE id = ?");
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
 /// Delete an account by id. Returns `true` if a row was removed.

@@ -13,7 +13,11 @@ use crate::models::{DraftAttachment, DraftId};
 /// hard limit.
 pub const MAX_DRAFT_ATTACHMENT_BYTES: i64 = 25 * 1024 * 1024;
 
-const COLS: &str = "id, draft_id, filename, content_type, size_bytes, created_at";
+macro_rules! cols {
+    () => {
+        "id, draft_id, filename, content_type, size_bytes, created_at"
+    };
+}
 
 /// Input record for [`create`] / [`create_tx`]: metadata plus the
 /// inline content bytes to persist alongside the draft.
@@ -54,8 +58,10 @@ pub async fn create(
     .bind(&new.content)
     .execute(pool)
     .await?;
-    Ok(sqlx::query_as::<_, DraftAttachment>(&format!(
-        "SELECT {COLS} FROM draft_attachments WHERE id = ?"
+    Ok(sqlx::query_as::<_, DraftAttachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM draft_attachments WHERE id = ?"
     ))
     .bind(id)
     .fetch_one(pool)
@@ -86,8 +92,10 @@ pub async fn create_tx(
     .bind(&new.content)
     .execute(&mut **tx)
     .await?;
-    Ok(sqlx::query_as::<_, DraftAttachment>(&format!(
-        "SELECT {COLS} FROM draft_attachments WHERE id = ?"
+    Ok(sqlx::query_as::<_, DraftAttachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM draft_attachments WHERE id = ?"
     ))
     .bind(id)
     .fetch_one(&mut **tx)
@@ -104,8 +112,10 @@ pub async fn list_for_draft(
     pool: &SqlitePool,
     draft_id: DraftId,
 ) -> Result<Vec<DraftAttachment>, DbError> {
-    Ok(sqlx::query_as::<_, DraftAttachment>(&format!(
-        "SELECT {COLS} FROM draft_attachments WHERE draft_id = ? ORDER BY created_at, id"
+    Ok(sqlx::query_as::<_, DraftAttachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM draft_attachments WHERE draft_id = ? ORDER BY created_at, id"
     ))
     .bind(draft_id)
     .fetch_all(pool)

@@ -1,22 +1,17 @@
-//! RFC 5322 / MIME parsing — raw bytes in, [`ParsedEmail`] out.
+//! RFC 5322 / MIME parsing: raw bytes in, [`ParsedEmail`] out.
 //!
-//! Default entry point: [`parse`]. It pulls headers, normalises
-//! recipient lists, picks `text/plain` and `text/html` body parts, and
-//! collects attachments into [`ParsedAttachment`] with a
-//! [`Disposition`] tag. Hot paths that do not need `raw_headers` can
-//! use [`parse_with_options`] with [`ParseOptions::without_raw_headers`].
-//!
-//! This is the bench-gate hot path: [`parse`] runs on every inbound
-//! IMAP message and CLAUDE.md targets ≥ 5,000 msgs/sec for parsing
-//! throughput. Underlying dep is `mail-parser` (Tier 2 in CLAUDE.md —
-//! wrapped here so the rest of the crate doesn't import it directly).
+//! [`parse`] runs on every inbound IMAP message, so it is the hot path
+//! (target: at least 5,000 messages per second). It wraps `mail-parser`
+//! so the rest of the crate does not import it directly.
 //!
 //! Failures land in [`crate::error::MailError::Parse`].
 
-use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders, PartType};
+use chrono::{DateTime, Utc};
+use mail_parser::{AddressList, ContentType, MessageParser, PartKind, TextList};
 use serde::{Deserialize, Serialize};
 
 use crate::error::MailError;
+use crate::html;
 
 /// How a MIME part is meant to appear to the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +39,7 @@ pub struct ParsedAttachment {
 }
 
 /// Parsed representation of a single RFC 5322 / MIME message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ParsedEmail {
     /// `Message-ID` header value with angle brackets stripped.
     pub message_id: Option<String>,
@@ -58,50 +53,24 @@ pub struct ParsedEmail {
     pub to: Vec<String>,
     /// Addresses parsed out of the `Cc` header.
     pub cc: Vec<String>,
+    /// Addresses parsed out of the `Bcc` header (present on sent copies).
+    pub bcc: Vec<String>,
+    /// First address of the `Reply-To` header.
+    pub reply_to: Option<String>,
+    /// `Date` header.
+    pub date: Option<DateTime<Utc>>,
     /// Decoded `Subject` header.
     pub subject: Option<String>,
-    /// First non-empty `text/plain` body part, if any.
+    /// Readable text: the first `text/plain` body part, or the visible text
+    /// of the first HTML part when the message has no plain part.
     pub text_body: Option<String>,
     /// First non-empty `text/html` body part, if any.
     pub html_body: Option<String>,
-    /// All headers as a JSON object, or [`serde_json::Value::Null`] when
-    /// [`ParseOptions::include_raw_headers`] is `false`.
-    pub raw_headers: serde_json::Value,
     /// Decoded attachments, both inline and traditional.
     pub attachments: Vec<ParsedAttachment>,
 }
 
-/// Tunables that control what [`parse_with_options`] keeps from the
-/// raw message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParseOptions {
-    /// Whether to populate [`ParsedEmail::raw_headers`] with every header.
-    pub include_raw_headers: bool,
-}
-
-impl ParseOptions {
-    /// Options that include the full `raw_headers` JSON map.
-    pub const fn with_raw_headers() -> Self {
-        Self {
-            include_raw_headers: true,
-        }
-    }
-
-    /// Options that skip the `raw_headers` JSON map for hot paths.
-    pub const fn without_raw_headers() -> Self {
-        Self {
-            include_raw_headers: false,
-        }
-    }
-}
-
-impl Default for ParseOptions {
-    fn default() -> Self {
-        Self::with_raw_headers()
-    }
-}
-
-/// Parse an RFC 5322 message with raw headers included.
+/// Parse an RFC 5322 message.
 ///
 /// # Errors
 ///
@@ -120,143 +89,102 @@ impl Default for ParseOptions {
 /// # Ok::<(), postblox_mail::error::MailError>(())
 /// ```
 pub fn parse(raw: &[u8]) -> Result<ParsedEmail, MailError> {
-    parse_with_options(raw, ParseOptions::default())
-}
-
-/// Parse an RFC 5322 message using the provided [`ParseOptions`].
-///
-/// # Errors
-///
-/// Returns [`MailError::Parse`] when the message is completely
-/// unparseable.
-pub fn parse_with_options(raw: &[u8], options: ParseOptions) -> Result<ParsedEmail, MailError> {
     let message = MessageParser::default()
         .parse(raw)
         .ok_or_else(|| MailError::Parse("completely unparseable message".into()))?;
 
-    let message_id = message.message_id().map(|s| strip_angles(s).to_string());
-
-    let in_reply_to = extract_text_value(message.in_reply_to())
-        .first()
-        .map(|s| strip_angles(s).to_string());
-
-    let references: Vec<String> = extract_text_value(message.references())
-        .iter()
-        .map(|s| strip_angles(s).to_string())
-        .collect();
-
-    let from = message
-        .from()
-        .and_then(|a| a.iter().find_map(|x| x.address().map(str::to_string)))
-        .unwrap_or_default();
-
-    let to = message.to().map(extract_addresses).unwrap_or_default();
-
-    let cc = message.cc().map(extract_addresses).unwrap_or_default();
-
-    let subject = message.subject().map(|s| s.to_string());
-
+    let non_empty = |text: &String| !text.is_empty();
     let text_body = message
-        .body_text(0)
-        .map(|s| s.into_owned())
-        .filter(|s| !s.is_empty());
-
+        .text_body()
+        .next()
+        .and_then(|part| {
+            let text = part.text()?;
+            Some(match part.kind() {
+                PartKind::Html => html::to_text(&text),
+                _ => text.into_owned(),
+            })
+        })
+        .filter(non_empty);
     let html_body = message
-        .body_html(0)
-        .map(|s| s.into_owned())
-        .filter(|s| !s.is_empty());
+        .html_body()
+        .find(|part| matches!(part.kind(), PartKind::Html))
+        .and_then(|part| part.text())
+        .map(|text| text.into_owned())
+        .filter(non_empty);
 
-    let raw_headers = if options.include_raw_headers {
-        build_raw_headers(&message)
-    } else {
-        serde_json::Value::Null
-    };
-
-    let mut attachments = Vec::with_capacity(message.parts.len().min(8));
-    for (i, part) in message.parts.iter().enumerate() {
+    let mut attachments = Vec::new();
+    for (i, part) in message.parts().enumerate().skip(1) {
         let disposition = part.content_disposition();
-        let disposition_type = disposition.map(|d| d.ctype());
-        let is_attachment = disposition_type == Some("attachment");
-        let is_inline = disposition_type == Some("inline");
-
-        let has_filename = part.attachment_name().is_some();
-
-        if !is_attachment && !is_inline && !has_filename {
+        let is_attachment = disposition.is_some_and(|d| d.is_attachment());
+        let is_inline = disposition.is_some_and(|d| d.is_inline());
+        let name = part.attachment_name();
+        if !is_attachment && !is_inline && name.is_none() {
             continue;
         }
-
-        // Skip text/html and text/plain body parts (index 0 is the root)
-        if i == 0 {
-            continue;
-        }
-        match &part.body {
-            PartType::Text(_) | PartType::Html(_) if !is_attachment && !has_filename => continue,
-            PartType::Multipart(_) | PartType::Message(_) => continue,
-            _ => {}
-        }
-
-        let data = match &part.body {
-            PartType::Binary(cow) | PartType::InlineBinary(cow) => cow.to_vec(),
-            PartType::Text(cow) => cow.as_bytes().to_vec(),
-            PartType::Html(cow) => cow.as_bytes().to_vec(),
-            _ => continue,
+        let data = match part.kind() {
+            PartKind::Multipart | PartKind::Message(_) => continue,
+            PartKind::Text | PartKind::Html => {
+                if !is_attachment && name.is_none() {
+                    continue;
+                }
+                match part.text() {
+                    Some(text) => text.into_owned().into_bytes(),
+                    None => part.decoded().into_owned(),
+                }
+            }
+            PartKind::Binary | PartKind::InlineBinary => part.decoded().into_owned(),
         };
-
         let content_type = part
             .content_type()
-            .map(|ct| {
-                let ctype = ct.ctype();
-                match ct.subtype() {
-                    Some(sub) => {
-                        let mut s = String::with_capacity(ctype.len() + 1 + sub.len());
-                        s.push_str(ctype);
-                        s.push('/');
-                        s.push_str(sub);
-                        s
-                    }
-                    None => ctype.to_string(),
-                }
-            })
-            .unwrap_or_else(|| "application/octet-stream".into());
-
-        let filename = part
-            .attachment_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                let ext = mime_to_ext(&content_type);
-                format!("attachment_{i}.{ext}")
-            });
-
-        let disposition = if is_inline {
-            Disposition::Inline
-        } else {
-            Disposition::Attachment
-        };
-
-        let content_id = part.content_id().map(|s| strip_angles(s).to_string());
-
+            .map_or_else(|| "application/octet-stream".into(), mime_type);
         attachments.push(ParsedAttachment {
-            filename,
+            filename: name.map_or_else(
+                || format!("attachment_{i}.{}", mime_to_ext(&content_type)),
+                str::to_string,
+            ),
             content_type,
             data,
-            disposition,
-            content_id,
+            disposition: if is_inline {
+                Disposition::Inline
+            } else {
+                Disposition::Attachment
+            },
+            content_id: part.content_id().map(strip_angles),
         });
     }
 
     Ok(ParsedEmail {
-        message_id,
-        in_reply_to,
-        references,
-        from,
-        to,
-        cc,
-        subject,
+        message_id: message.message_id().map(strip_angles),
+        in_reply_to: message
+            .in_reply_to()
+            .and_then(|ids| ids.first())
+            .map(strip_angles),
+        references: message.references().map(message_ids).unwrap_or_default(),
+        from: message
+            .from()
+            .and_then(|list| addresses(list).into_iter().next())
+            .unwrap_or_default(),
+        to: message.to().map(addresses).unwrap_or_default(),
+        cc: message.cc().map(addresses).unwrap_or_default(),
+        bcc: message.bcc().map(addresses).unwrap_or_default(),
+        reply_to: message
+            .reply_to()
+            .and_then(|list| addresses(list).into_iter().next()),
+        date: message
+            .date()
+            .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
+        subject: message.subject().map(str::to_string),
         text_body,
         html_body,
-        raw_headers,
         attachments,
     })
+}
+
+fn mime_type(content_type: ContentType<'_>) -> String {
+    match content_type.subtype() {
+        Some(subtype) => format!("{}/{subtype}", content_type.ctype()),
+        None => content_type.ctype().to_string(),
+    }
 }
 
 fn mime_to_ext(content_type: &str) -> &'static str {
@@ -277,79 +205,22 @@ fn mime_to_ext(content_type: &str) -> &'static str {
     }
 }
 
-fn strip_angles(s: &str) -> &str {
-    s.trim()
+fn strip_angles(id: &str) -> String {
+    id.trim()
         .trim_start_matches('<')
         .trim_end_matches('>')
         .trim()
+        .to_string()
 }
 
-fn extract_addresses(addr: &Address) -> Vec<String> {
-    addr.iter()
-        .filter_map(|a| a.address().map(|s| s.to_string()))
+fn message_ids(ids: TextList<'_>) -> Vec<String> {
+    ids.iter().map(strip_angles).collect()
+}
+
+fn addresses(list: AddressList<'_>) -> Vec<String> {
+    list.mailboxes()
+        .filter_map(|mailbox| mailbox.address().map(str::to_string))
         .collect()
-}
-
-fn extract_text_value<'a>(value: &'a HeaderValue) -> Vec<&'a str> {
-    match value {
-        HeaderValue::Text(s) => vec![s.as_ref()],
-        HeaderValue::TextList(list) => list.iter().map(|s| s.as_ref()).collect(),
-        _ => vec![],
-    }
-}
-
-fn build_raw_headers(message: &mail_parser::Message) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for header in message.headers() {
-        let name = header.name().to_string();
-        let value = header_value_to_json(header.value());
-        match map.entry(name) {
-            serde_json::map::Entry::Vacant(e) => {
-                e.insert(value);
-            }
-            serde_json::map::Entry::Occupied(mut e) => {
-                let existing = e.get_mut();
-                if let serde_json::Value::Array(arr) = existing {
-                    arr.push(value);
-                } else {
-                    let prev = existing.take();
-                    *existing = serde_json::Value::Array(vec![prev, value]);
-                }
-            }
-        }
-    }
-    serde_json::Value::Object(map)
-}
-
-fn header_value_to_json(value: &HeaderValue) -> serde_json::Value {
-    match value {
-        HeaderValue::Text(s) => serde_json::Value::String(s.to_string()),
-        HeaderValue::TextList(list) => serde_json::Value::Array(
-            list.iter()
-                .map(|s| serde_json::Value::String(s.to_string()))
-                .collect(),
-        ),
-        HeaderValue::Address(addr) => {
-            let addrs = extract_addresses(addr);
-            serde_json::Value::Array(addrs.into_iter().map(serde_json::Value::String).collect())
-        }
-        HeaderValue::DateTime(dt) => serde_json::Value::String(dt.to_rfc3339()),
-        HeaderValue::ContentType(ct) => {
-            let ctype = ct.ctype();
-            match ct.subtype() {
-                Some(sub) => {
-                    let mut s = String::with_capacity(ctype.len() + 1 + sub.len());
-                    s.push_str(ctype);
-                    s.push('/');
-                    s.push_str(sub);
-                    serde_json::Value::String(s)
-                }
-                None => serde_json::Value::String(ctype.to_string()),
-            }
-        }
-        HeaderValue::Empty => serde_json::Value::Null,
-        other => serde_json::Value::String(format!("{other:?}")),
-    }
 }
 
 #[cfg(test)]
@@ -600,23 +471,49 @@ Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
     }
 
     #[test]
-    fn test_parse_raw_headers_populated() {
-        let email = parse(&fixture("simple_text.eml")).unwrap();
-        assert!(email.raw_headers.is_object());
-        let obj = email.raw_headers.as_object().unwrap();
-        assert!(obj.contains_key("From") || obj.contains_key("Subject"));
+    fn test_parse_reply_to_bcc_and_date_are_read() {
+        let email = parse(
+            b"From: list@example.com\r\nReply-To: Ann <ann@example.com>\r\n\
+Bcc: hidden@example.com\r\nDate: Sat, 20 Nov 2021 14:22:01 -0800\r\n\r\nhi",
+        )
+        .unwrap();
+        assert_eq!(email.reply_to.as_deref(), Some("ann@example.com"));
+        assert_eq!(email.bcc, ["hidden@example.com"]);
+        assert_eq!(
+            email.date.unwrap().to_rfc3339(),
+            "2021-11-20T22:22:01+00:00"
+        );
     }
 
     #[test]
-    fn test_parse_with_options_without_raw_headers_leaves_null() {
-        let raw = fixture("simple_text.eml");
-        let default_email = parse(&raw).unwrap();
-        let email = parse_with_options(&raw, ParseOptions::without_raw_headers()).unwrap();
+    fn test_parse_html_only_message_gives_visible_text() {
+        let email = parse(
+            b"From: a@example.com\r\nContent-Type: text/html\r\n\r\n\
+<h1>Winter Sale</h1><p>Save</p><div style=\"display:none\">ignore me</div>",
+        )
+        .unwrap();
+        let text = email.text_body.unwrap();
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["Winter", "Sale", "Save"]
+        );
+        assert!(email.html_body.unwrap().contains("ignore me"));
+    }
 
-        assert!(default_email.raw_headers.is_object());
-        assert!(email.raw_headers.is_null());
-        assert_eq!(email.message_id, default_email.message_id);
-        assert_eq!(email.subject, default_email.subject);
+    #[test]
+    fn test_parse_plain_only_message_has_no_html_body() {
+        let email = parse(b"From: a@example.com\r\n\r\nplain").unwrap();
+        assert_eq!(email.text_body.as_deref(), Some("plain"));
+        assert!(email.html_body.is_none());
+    }
+
+    #[test]
+    fn test_parse_gb2312_body_is_decoded() {
+        let email = parse(
+            b"From: a@example.com\r\nContent-Type: text/plain; charset=gb2312\r\n\r\n\xc4\xe3\xba\xc3",
+        )
+        .unwrap();
+        assert_eq!(email.text_body.as_deref(), Some("\u{4f60}\u{597d}"));
     }
 
     #[test]

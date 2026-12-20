@@ -14,7 +14,11 @@ use uuid::Uuid;
 use crate::db::DbError;
 use crate::models::AuditEntry;
 
-const COLS: &str = "id, actor, action, target, details, created_at";
+macro_rules! cols {
+    () => {
+        "id, actor, action, target, details, created_at"
+    };
+}
 
 /// Input record for [`record`]: every column needed to insert a new
 /// row into the `audit_log` table.
@@ -46,10 +50,14 @@ pub async fn record(pool: &SqlitePool, new: &NewAuditEntry) -> Result<AuditEntry
         .execute(pool)
         .await?;
     Ok(
-        sqlx::query_as::<_, AuditEntry>(&format!("SELECT {COLS} FROM audit_log WHERE id = ?"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
+        sqlx::query_as::<_, AuditEntry>(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM audit_log WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await?,
     )
 }
 
@@ -66,8 +74,10 @@ pub async fn list_recent(
     // rowid is the strictly-monotonic insertion order; created_at can
     // collide on the same millisecond. Tie-break on rowid so pagination
     // is deterministic.
-    Ok(sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT {COLS} FROM audit_log ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+    Ok(sqlx::query_as::<_, AuditEntry>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM audit_log ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
     ))
     .bind(limit.clamp(1, 500))
     .bind(offset.max(0))
@@ -85,8 +95,10 @@ pub async fn list_by_actor(
     actor: &str,
     limit: i64,
 ) -> Result<Vec<AuditEntry>, DbError> {
-    Ok(sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT {COLS} FROM audit_log WHERE actor = ? \
+    Ok(sqlx::query_as::<_, AuditEntry>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM audit_log WHERE actor = ? \
          ORDER BY created_at DESC, rowid DESC LIMIT ?"
     ))
     .bind(actor)

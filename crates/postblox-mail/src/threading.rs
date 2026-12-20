@@ -144,13 +144,8 @@ mod tests {
             in_reply_to: in_reply_to.map(String::from),
             references: references.iter().map(|s| s.to_string()).collect(),
             from: "test@example.com".into(),
-            to: vec![],
-            cc: vec![],
             subject: subject.map(String::from),
-            text_body: None,
-            html_body: None,
-            raw_headers: serde_json::Value::Null,
-            attachments: vec![],
+            ..ParsedEmail::default()
         }
     }
 

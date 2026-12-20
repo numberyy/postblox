@@ -42,10 +42,14 @@ pub struct NewDraft {
     pub references_header: Option<String>,
 }
 
-const SELECT: &str = "\
+macro_rules! cols {
+    () => {
+        "\
     id, account_id, in_reply_to_msg, to_addrs, cc_addrs, bcc_addrs, subject, \
     text_body, html_body, in_reply_to, references_header, remote_folder_id, \
-    remote_uid, created_at, updated_at";
+    remote_uid, created_at, updated_at"
+    };
+}
 
 /// Insert a new draft row and return the persisted record.
 ///
@@ -56,13 +60,14 @@ const SELECT: &str = "\
 /// any other SQLite error.
 pub async fn create(pool: &SqlitePool, new: &NewDraft) -> Result<Draft, DbError> {
     let id = DraftId::new();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO drafts \
          (id, account_id, in_reply_to_msg, to_addrs, cc_addrs, bcc_addrs, \
           subject, text_body, html_body, in_reply_to, references_header) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING {SELECT}"
+         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(new.account_id)
         .bind(new.in_reply_to_msg)
@@ -107,13 +112,14 @@ pub async fn update(
     id: DraftId,
     patch: &DraftPatch<'_>,
 ) -> Result<Option<Draft>, DbError> {
-    let q = format!(
+    let q = concat!(
         "UPDATE drafts SET to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, \
          text_body=?, html_body=?, \
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? RETURNING {SELECT}"
+         WHERE id=? RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(patch.to_addrs)
         .bind(patch.cc_addrs)
         .bind(patch.bcc_addrs)
@@ -136,13 +142,14 @@ pub async fn update_tx(
     id: DraftId,
     patch: &DraftPatch<'_>,
 ) -> Result<Option<Draft>, DbError> {
-    let q = format!(
+    let q = concat!(
         "UPDATE drafts SET to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, \
          text_body=?, html_body=?, \
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? RETURNING {SELECT}"
+         WHERE id=? RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(patch.to_addrs)
         .bind(patch.cc_addrs)
         .bind(patch.bcc_addrs)
@@ -161,8 +168,8 @@ pub async fn update_tx(
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: DraftId) -> Result<Option<Draft>, DbError> {
-    let q = format!("SELECT {SELECT} FROM drafts WHERE id = ?");
-    Ok(sqlx::query_as(&q).bind(id).fetch_optional(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM drafts WHERE id = ?");
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
 /// List drafts for an account, most-recently updated first.
@@ -174,8 +181,12 @@ pub async fn list_by_account(
     pool: &SqlitePool,
     account_id: AccountId,
 ) -> Result<Vec<Draft>, DbError> {
-    let q = format!("SELECT {SELECT} FROM drafts WHERE account_id = ? ORDER BY updated_at DESC");
-    Ok(sqlx::query_as(&q).bind(account_id).fetch_all(pool).await?)
+    let q = concat!(
+        "SELECT ",
+        cols!(),
+        " FROM drafts WHERE account_id = ? ORDER BY updated_at DESC"
+    );
+    Ok(sqlx::query_as(q).bind(account_id).fetch_all(pool).await?)
 }
 
 /// Delete a draft by id. Returns `true` if a row was removed.

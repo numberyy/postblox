@@ -152,7 +152,11 @@ pub async fn query(
     // enforced as each row arrives; worst-case materialization is one row
     // rather than the whole capped set.
     timeout(QUERY_TIMEOUT, async {
-        let mut rows = sqlx::query(&capped_sql).bind(cap as i64).fetch(pool);
+        // Running the caller's SQL is this function's purpose: `validate_query`
+        // allows one SELECT only, and the daemon passes a read-only pool.
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(capped_sql))
+            .bind(cap as i64)
+            .fetch(pool);
         let mut out = Vec::new();
         let mut budget = ResponseBudget::default();
         while let Some(row) = rows.try_next().await? {

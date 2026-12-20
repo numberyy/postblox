@@ -6,20 +6,18 @@ rust-version.workspace = true
 description = "Framework-free email parsing, threading, reply, and MIME building for postblox."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true }
-mail-parser = { workspace = true }
+mail-parser = { version = "1", features = ["full_encoding"] }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false }
+criterion = { version = "0.8", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]

@@ -202,8 +202,6 @@ const LIST_BY_THREAD_QUERY: &str = concat!(
     " FROM messages WHERE thread_id = ? ORDER BY internal_date"
 );
 
-const EXISTING_UIDS_PREFIX: &str = "SELECT uid FROM messages WHERE folder_id = ? AND uid IN (";
-const EXISTING_UIDS_SUFFIX: &str = ")";
 const SET_FLAGS_QUERY: &str = "UPDATE messages SET flags = ? WHERE id = ? AND flags <> ?";
 const MESSAGE_EXISTS_QUERY: &str = "SELECT 1 FROM messages WHERE id = ? LIMIT 1";
 
@@ -358,26 +356,17 @@ pub async fn existing_uids(
     if uids.is_empty() {
         return Ok(Default::default());
     }
-    // Each placeholder contributes "?" plus a separating "," — 2 bytes per
-    // uid except the last one. Pre-allocate so the loop never re-grows.
-    let placeholder_len = uids.len() * 2 - 1;
-    let mut q = String::with_capacity(
-        EXISTING_UIDS_PREFIX.len() + placeholder_len + EXISTING_UIDS_SUFFIX.len(),
-    );
-    q.push_str(EXISTING_UIDS_PREFIX);
-    for i in 0..uids.len() {
-        if i > 0 {
-            q.push(',');
-        }
-        q.push('?');
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("SELECT uid FROM messages WHERE folder_id = ");
+    qb.push_bind(folder_id);
+    qb.push(" AND uid IN (");
+    let mut separated = qb.separated(",");
+    for uid in uids {
+        separated.push_bind(*uid);
     }
-    q.push_str(EXISTING_UIDS_SUFFIX);
-    let mut query = sqlx::query_as::<_, (i64,)>(&q).bind(folder_id);
-    for u in uids {
-        query = query.bind(u);
-    }
-    let rows = query.fetch_all(pool).await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
+    separated.push_unseparated(")");
+    let rows: Vec<(i64,)> = qb.build_query_as().fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(uid,)| uid).collect())
 }
 
 /// Replace the flag list for a message. Reports whether a row was

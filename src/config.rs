@@ -194,7 +194,7 @@ fn normalize(raw: RawConfig) -> Result<Config, ConfigError> {
         && secrets
             .passphrase
             .as_deref()
-            .map_or(true, |passphrase| passphrase.is_empty())
+            .is_none_or(|passphrase| passphrase.is_empty())
     {
         return Err(ConfigError::Invalid(
             "[secrets] backend = \"file\" requires non-empty passphrase".into(),

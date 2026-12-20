@@ -21,7 +21,6 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
-use rand::RngCore;
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -219,16 +218,15 @@ fn encrypt(
 ) -> Result<Vec<u8>, SecretError> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    let mut rng = rand::thread_rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce_bytes);
+    rand::fill(&mut salt);
+    rand::fill(&mut nonce_bytes);
 
     let key = derive_key(passphrase, &salt, kdf)?;
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     let plaintext =
         serde_json::to_vec(map).map_err(|e| SecretError::Decode(format!("serialise map: {e}")))?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_ref())
         .map_err(|e| SecretError::Crypto(format!("encrypt: {e}")))?;
 
     let mut out = Vec::with_capacity(1 + SALT_LEN + NONCE_LEN + ciphertext.len());
@@ -253,13 +251,14 @@ fn decrypt(
             bytes[0]
         )));
     }
-    let salt = &bytes[1..1 + SALT_LEN];
-    let nonce = &bytes[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN];
-    let ct = &bytes[1 + SALT_LEN + NONCE_LEN..];
+    let (salt, rest) = bytes[1..].split_at(SALT_LEN);
+    let (nonce, ct) = rest
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or_else(|| SecretError::Decode("file too short".into()))?;
     let key = derive_key(passphrase, salt, kdf)?;
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_ref()));
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce), ct)
+        .decrypt(&Nonce::from(*nonce), ct)
         .map_err(|_| SecretError::Crypto("aead authentication failed".into()))?;
     serde_json::from_slice(&plaintext)
         .map_err(|e| SecretError::Decode(format!("plaintext json: {e}")))
@@ -276,6 +275,19 @@ mod tests {
             pass,
             KdfParams::insecure_for_tests(),
         )
+    }
+
+    #[tokio::test]
+    async fn test_get_opens_a_file_written_by_the_first_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.bin");
+        std::fs::write(&path, include_bytes!("../../tests/fixtures/secrets-v1.bin")).unwrap();
+        let store = FileSecretStore::new(&path, "fixture passphrase");
+        let account: AccountId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+
+        let secret = store.get(account).await.unwrap().unwrap();
+
+        assert_eq!(secret.as_str(), "pässwörd-from-v1");
     }
 
     #[tokio::test]

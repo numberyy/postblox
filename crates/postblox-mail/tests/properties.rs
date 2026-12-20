@@ -1,5 +1,5 @@
 use postblox_mail::builder::{build_mime_full, MimeAttachment, MimeBuildOptions, ReplyHeaders};
-use postblox_mail::parser::{parse_with_options, ParseOptions};
+use postblox_mail::parser::parse;
 use postblox_mail::reply_extract::extract_reply;
 use postblox_mail::threading::normalize_subject;
 use proptest::prelude::*;
@@ -81,7 +81,7 @@ proptest! {
             reply: ReplyHeaders::default(),
         });
 
-        let parsed = parse_with_options(&raw, ParseOptions::without_raw_headers())?;
+        let parsed = parse(&raw)?;
 
         prop_assert_eq!(parsed.from, "alice@example.com");
         prop_assert_eq!(parsed.to, to);

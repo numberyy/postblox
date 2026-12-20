@@ -2,12 +2,11 @@
 name = "postblox"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.98"
 description = "Local-first email TUI and MCP bridge for AI agents."
 authors = ["Nikhil <numberyy@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/numberyy/postblox"
-homepage = "https://github.com/numberyy/postblox"
 documentation = "https://docs.rs/postblox"
 readme = "README.md"
 keywords = ["email", "imap", "tui", "mcp", "sqlite"]
@@ -29,10 +28,9 @@ members = ["crates/postblox-mail"]
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/numberyy/postblox"
-homepage = "https://github.com/numberyy/postblox"
 documentation = "https://docs.rs/postblox"
 
 [workspace.dependencies]
@@ -40,9 +38,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-mail-parser = "0.9"
 thiserror = "2"
-base64 = "0.22"
+base64 = "0.23"
 
 [[bin]]
 name = "postblox"
@@ -69,39 +66,38 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
-mail-parser = { workspace = true }
 thiserror = { workspace = true }
 postblox-mail = { path = "crates/postblox-mail" }
 anyhow = "1"
 base64 = { workspace = true }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+reqwest = { version = "0.13", features = ["form", "json", "rustls"], default-features = false }
 tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "sync", "fs", "net", "io-util", "io-std", "process", "signal", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "macros", "json"] }
-toml = "0.8"
-dirs = "6"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "macros", "json"] }
+toml = "1"
+dirs = "7"
 async-trait = "0.1"
-async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 futures = "0.3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-platform-verifier = "0.7"
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder"] }
-aes-gcm = "0.10"
-argon2 = "0.5"
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+aes-gcm = "0.11"
+argon2 = "0.6"
 zeroize = { version = "1", features = ["zeroize_derive"] }
-rand = "0.8"
+rand = "0.10"
 tokio-util = "0.7"
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 unicode-width = "0.2"
-keyring = { version = "3.6", features = ["apple-native", "linux-native-sync-persistent", "crypto-rust"] }
+keyring = "4"
 mime_guess = { version = "2", default-features = false }
 arboard = { version = "3", default-features = false }
 
 [dev-dependencies]
-mockall = "0.14"
+mockall = "0.15"
 tempfile = "3"
 
 [profile.release]

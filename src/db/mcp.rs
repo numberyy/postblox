@@ -9,7 +9,11 @@ use crate::models::{ApprovalState, GateAction, McpApproval, McpGate};
 
 // -------- gates --------
 
-const GATE_SELECT: &str = "id, tool, arg_pattern, action, note, created_at";
+macro_rules! gate_cols {
+    () => {
+        "id, tool, arg_pattern, action, note, created_at"
+    };
+}
 
 /// Insert an MCP gate row and return the persisted record.
 ///
@@ -24,11 +28,12 @@ pub async fn create_gate(
     note: Option<&str>,
 ) -> Result<McpGate, DbError> {
     let id = Uuid::new_v4();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO mcp_gates (id, tool, arg_pattern, action, note) \
-         VALUES (?,?,?,?,?) RETURNING {GATE_SELECT}"
+         VALUES (?,?,?,?,?) RETURNING ",
+        gate_cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(tool)
         .bind(arg_pattern)
@@ -44,8 +49,12 @@ pub async fn create_gate(
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
 pub async fn list_gates(pool: &SqlitePool) -> Result<Vec<McpGate>, DbError> {
-    let q = format!("SELECT {GATE_SELECT} FROM mcp_gates ORDER BY tool, created_at");
-    Ok(sqlx::query_as(&q).fetch_all(pool).await?)
+    let q = concat!(
+        "SELECT ",
+        gate_cols!(),
+        " FROM mcp_gates ORDER BY tool, created_at"
+    );
+    Ok(sqlx::query_as(q).fetch_all(pool).await?)
 }
 
 /// List MCP gates that target a specific tool, oldest first.
@@ -54,8 +63,12 @@ pub async fn list_gates(pool: &SqlitePool) -> Result<Vec<McpGate>, DbError> {
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
 pub async fn list_gates_for_tool(pool: &SqlitePool, tool: &str) -> Result<Vec<McpGate>, DbError> {
-    let q = format!("SELECT {GATE_SELECT} FROM mcp_gates WHERE tool = ? ORDER BY created_at");
-    Ok(sqlx::query_as(&q).bind(tool).fetch_all(pool).await?)
+    let q = concat!(
+        "SELECT ",
+        gate_cols!(),
+        " FROM mcp_gates WHERE tool = ? ORDER BY created_at"
+    );
+    Ok(sqlx::query_as(q).bind(tool).fetch_all(pool).await?)
 }
 
 /// Delete an MCP gate by id. Returns `true` if a row was removed.
@@ -74,7 +87,11 @@ pub async fn delete_gate(pool: &SqlitePool, id: Uuid) -> Result<bool, DbError> {
 
 // -------- approvals --------
 
-const APPROVAL_SELECT: &str = "id, tool, args, summary, state, decided_at, decided_by, created_at";
+macro_rules! approval_cols {
+    () => {
+        "id, tool, args, summary, state, decided_at, decided_by, created_at"
+    };
+}
 
 /// Insert a pending MCP approval row and return the persisted record.
 ///
@@ -88,11 +105,12 @@ pub async fn create_approval(
     summary: &str,
 ) -> Result<McpApproval, DbError> {
     let id = Uuid::new_v4();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO mcp_approvals (id, tool, args, summary) \
-         VALUES (?,?,?,?) RETURNING {APPROVAL_SELECT}"
+         VALUES (?,?,?,?) RETURNING ",
+        approval_cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(tool)
         .bind(args)
@@ -108,8 +126,12 @@ pub async fn create_approval(
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get_approval(pool: &SqlitePool, id: Uuid) -> Result<Option<McpApproval>, DbError> {
-    let q = format!("SELECT {APPROVAL_SELECT} FROM mcp_approvals WHERE id = ?");
-    Ok(sqlx::query_as(&q).bind(id).fetch_optional(pool).await?)
+    let q = concat!(
+        "SELECT ",
+        approval_cols!(),
+        " FROM mcp_approvals WHERE id = ?"
+    );
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
 /// List approvals, optionally filtered by state. Newest first, with a
@@ -130,11 +152,13 @@ pub async fn list_approvals(
     // collide on the same millisecond.
     let rows = match state {
         Some(s) => {
-            let q = format!(
-                "SELECT {APPROVAL_SELECT} FROM mcp_approvals WHERE state = ? \
+            let q = concat!(
+                "SELECT ",
+                approval_cols!(),
+                " FROM mcp_approvals WHERE state = ? \
                  ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
             );
-            sqlx::query_as(&q)
+            sqlx::query_as(q)
                 .bind(s)
                 .bind(limit)
                 .bind(offset)
@@ -142,11 +166,13 @@ pub async fn list_approvals(
                 .await?
         }
         None => {
-            let q = format!(
-                "SELECT {APPROVAL_SELECT} FROM mcp_approvals \
+            let q = concat!(
+                "SELECT ",
+                approval_cols!(),
+                " FROM mcp_approvals \
                  ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
             );
-            sqlx::query_as(&q)
+            sqlx::query_as(q)
                 .bind(limit)
                 .bind(offset)
                 .fetch_all(pool)

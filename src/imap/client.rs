@@ -87,9 +87,9 @@ impl RustlsConnector {
     /// config from the platform verifier (typically a missing or
     /// unreadable system root store).
     pub fn new() -> Result<Self, ImapError> {
-        // Install the ring crypto provider once per process. Multiple
-        // installs return Err which we treat as benign (already set).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install the crypto provider once per process. A second install
+        // returns Err, which is benign: the provider is already set.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use rustls_platform_verifier::ConfigVerifierExt;
         let config = rustls::ClientConfig::with_platform_verifier()
             .map_err(|e| ImapError::Tls(e.to_string()))?;

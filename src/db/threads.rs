@@ -13,8 +13,12 @@ use sqlx::SqlitePool;
 use crate::db::DbError;
 use crate::models::{AccountId, Thread, ThreadId};
 
-const SELECT: &str = "\
-    id, account_id, external_id, subject, last_message_at, message_count, created_at";
+macro_rules! cols {
+    () => {
+        "\
+    id, account_id, external_id, subject, last_message_at, message_count, created_at"
+    };
+}
 
 /// Insert a thread row and return the persisted record.
 ///
@@ -30,11 +34,12 @@ pub async fn create(
     subject: Option<&str>,
 ) -> Result<Thread, DbError> {
     let id = ThreadId::new();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO threads (id, account_id, external_id, subject) \
-         VALUES (?,?,?,?) RETURNING {SELECT}"
+         VALUES (?,?,?,?) RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(account_id)
         .bind(external_id)
@@ -54,8 +59,12 @@ pub async fn get_by_external_id(
     account_id: AccountId,
     external_id: &str,
 ) -> Result<Option<Thread>, DbError> {
-    let q = format!("SELECT {SELECT} FROM threads WHERE account_id = ? AND external_id = ?");
-    Ok(sqlx::query_as(&q)
+    let q = concat!(
+        "SELECT ",
+        cols!(),
+        " FROM threads WHERE account_id = ? AND external_id = ?"
+    );
+    Ok(sqlx::query_as(q)
         .bind(account_id)
         .bind(external_id)
         .fetch_optional(pool)
@@ -74,12 +83,14 @@ pub async fn list_recent(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Thread>, DbError> {
-    let q = format!(
-        "SELECT {SELECT} FROM threads WHERE account_id = ? \
+    let q = concat!(
+        "SELECT ",
+        cols!(),
+        " FROM threads WHERE account_id = ? \
          ORDER BY last_message_at DESC NULLS LAST, created_at DESC \
          LIMIT ? OFFSET ?"
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(account_id)
         .bind(limit.clamp(1, 500))
         .bind(offset.max(0))
