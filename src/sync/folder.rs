@@ -16,6 +16,7 @@ use crate::attachments;
 use crate::db;
 use crate::imap::{FetchedMessage, FolderState, ImapSession, ListedMessage};
 use crate::ipc::{Hub, Topic};
+use crate::mail::imposter::Known;
 use crate::mail::parser::{self, ParsedEmail};
 use crate::models::{
     AddressList, Folder, FolderId, FolderRole, MessageFlags, MessageId, SenderState, ThreadId,
@@ -374,6 +375,7 @@ async fn store(
     let mut tx = db::write(pool).await?;
     let mut stored = Vec::with_capacity(fetched.len());
     let mut with_files = Vec::new();
+    let mut known = None;
     let result = async {
         for (message, mut email) in fetched.iter().zip(parsed) {
             let files = std::mem::take(&mut email.attachments);
@@ -388,7 +390,8 @@ async fn store(
                 db::drafts::delete_if_sent(&mut tx, folder.account_id, message_id).await?;
             }
             let is_arrival = is_arrival(folder, message.uid);
-            let is_blocked = note_people(&mut tx, folder.role, &email, is_arrival).await?;
+            let is_blocked =
+                note_people(&mut tx, folder.role, &email, is_arrival, &mut known).await?;
             let is_news = is_arrival && !is_blocked && is_news(&mut tx, folder, &email).await?;
             let row = new_message(folder, thread, message, email);
             let id = db::messages::create(&mut *tx, &row).await?;
@@ -439,12 +442,13 @@ async fn is_news(
 
 /// Tell the screener who wrote, or who the person wrote to. Everybody who
 /// wrote before the first pass over a folder is a known sender. Returns
-/// whether the sender is blocked.
+/// whether the sender is blocked. `known` is loaded for the first new sender.
 async fn note_people(
     tx: &mut Transaction<'_, Sqlite>,
     role: FolderRole,
     email: &ParsedEmail,
     is_arrival: bool,
+    known: &mut Option<Known>,
 ) -> Result<bool, SyncError> {
     match role {
         FolderRole::Sent => {
@@ -465,7 +469,24 @@ async fn note_people(
         SenderState::Accepted
     };
     db::senders::note(&mut **tx, &email.from, email.subject.as_deref(), state).await?;
-    Ok(db::senders::state(&mut **tx, &email.from).await? == Some(SenderState::Blocked))
+    let sender = db::senders::get(&mut **tx, &email.from).await?;
+    let state = sender.map(|sender| sender.state);
+    if is_arrival && state == Some(SenderState::New) {
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let people = db::senders::known_names(&mut **tx).await?;
+                let people = people.iter();
+                known.insert(Known::new(
+                    people.map(|(address, name)| (address.as_str(), name.as_deref())),
+                ))
+            }
+        };
+        if let Some(doubt) = known.doubt(email.from_name.as_deref(), &email.from) {
+            db::senders::warn(&mut **tx, &email.from, &doubt).await?;
+        }
+    }
+    Ok(state == Some(SenderState::Blocked))
 }
 
 const SNIPPET_CHARS: usize = 200;

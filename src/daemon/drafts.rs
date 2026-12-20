@@ -307,10 +307,14 @@ impl Daemon {
                 warnings.push(not_an_address(address).message);
                 continue;
             }
-            match db::senders::state(&self.pool, address).await? {
+            let sender = db::senders::get(&self.pool, address).await?;
+            match sender.as_ref().map(|sender| sender.state) {
                 Some(SenderState::Accepted) => {}
                 Some(SenderState::Blocked) => blocked.push(address.as_str()),
                 Some(SenderState::New) | None => new.push(address.as_str()),
+            }
+            if sender.is_some_and(|sender| sender.warning.is_some()) {
+                warnings.push(format!("{address} looks like somebody else whom you know"));
             }
         }
         for (what, addresses) in [("you blocked", blocked), ("first message to", new)] {

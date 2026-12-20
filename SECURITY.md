@@ -43,6 +43,9 @@ used. You get an answer within 7 days. Only the newest version gets corrections.
 - **Some hidden text stays.** postblox does not draw HTML. It does not find text
   that a style sheet, a color or a position hides, so an agent can see text that
   a browser does not show.
+- **Not each false sender has a warning.** postblox compares the names and sites
+  of new senders with the ones that you know. It does not check the signature of
+  mail, so a message with the exact address of a known person has no warning.
 - **A hidden message can show in other mail.** A rule such as `deny read with
   ADDRESS` hides messages, not facts. A reply from another person can quote the
   text, and the number of messages in a folder still counts the hidden ones.

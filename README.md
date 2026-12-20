@@ -85,6 +85,9 @@ the sender that you read the mail.
 
 To attach files, press `ctrl-a` in the composer, or drop them on the terminal.
 
+A new address with a name that you know, or with a site such as `paypa1.com`, has
+the mark `[check]`. The message says whom it looks like.
+
 Each message waits 10 seconds before it goes out, also a message of an agent. The
 bottom line shows it, and `z` stops it: it is a draft again. Change the time with
 `undo_seconds` in the settings.

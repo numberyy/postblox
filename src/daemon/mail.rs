@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::Daemon;
 use crate::attachments::{self, AttachmentError, TextPreview};
-use crate::db::{self, search::SearchHit};
+use crate::db::{self, search::SearchHit, senders::Sender};
 use crate::ipc::{Caller, ErrorCode, RpcError};
 use crate::mail::links::{self, Link};
 use crate::mail::{prefill, Original, ReplyKind};
@@ -81,7 +81,7 @@ impl Daemon {
             db::attachments::list_for_message(&self.pool, message.head.id).await?;
         // The pictures of a signature are not what a person looks for.
         attachments.sort_by_key(|file| file.disposition == AttachmentDisposition::Inline);
-        let is_new_sender = self.is_new_sender(&message.head).await?;
+        let new_sender = self.new_sender(&message.head).await?;
         let links = self.links(message.head.id, message.text_body.as_deref());
         let link_count = links.await?.len();
         let mut is_cut = false;
@@ -94,13 +94,18 @@ impl Daemon {
             is_cut,
             attachments,
             link_count,
-            is_new_sender,
+            is_new_sender: new_sender.is_some(),
+            sender_warning: new_sender.and_then(|sender| sender.warning),
         })
     }
 
-    pub(super) async fn is_new_sender(&self, message: &MessageSummary) -> Result<bool, RpcError> {
-        let state = db::senders::state(&self.pool, &message.from_addr).await?;
-        Ok(state == Some(SenderState::New))
+    /// The sender of a message, if they wait in the screener.
+    pub(super) async fn new_sender(
+        &self,
+        message: &MessageSummary,
+    ) -> Result<Option<Sender>, RpcError> {
+        let sender = db::senders::get(&self.pool, &message.from_addr).await?;
+        Ok(sender.filter(|sender| sender.state == SenderState::New))
     }
 
     pub(super) async fn prepare(

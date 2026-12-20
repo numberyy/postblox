@@ -786,23 +786,20 @@ async fn test_screener_learns_who_is_new_and_removes_blocked_mail() {
         .state()
         .deliver("INBOX", from("1@x", "old@example.com"));
     lab.start().await;
-    let state = |address: &'static str| db::senders::state(&lab.pool, address);
-    assert_eq!(
-        state("old@example.com").await.unwrap(),
-        Some(SenderState::Accepted)
-    );
+    let state = async |address: &str| {
+        let sender = db::senders::get(&lab.pool, address).await.unwrap();
+        sender.map(|sender| sender.state)
+    };
+    assert_eq!(state("old@example.com").await, Some(SenderState::Accepted));
 
     lab.server.change(|s| {
         s.deliver("INBOX", from("2@x", "stranger@example.com"));
         s.deliver("Sent", from("3@x", "me@example.com"));
     });
     lab.settle().await;
-    assert_eq!(
-        state("stranger@example.com").await.unwrap(),
-        Some(SenderState::New)
-    );
+    assert_eq!(state("stranger@example.com").await, Some(SenderState::New));
     for known in ["friend@example.com", "me@example.com"] {
-        let found = state(known).await.unwrap();
+        let found = state(known).await;
         assert_eq!(found, Some(SenderState::Accepted), "{known}");
     }
 
@@ -815,6 +812,44 @@ async fn test_screener_learns_who_is_new_and_removes_blocked_mail() {
     until(|| async { lab.server.state().folder("Trash").messages.len() == 2 }).await;
     assert_eq!(lab.server.state().folder("INBOX").messages.len(), 1);
     assert!(new_mail.heard_nothing(), "blocked mail is not announced");
+}
+
+#[tokio::test]
+async fn test_new_sender_who_looks_like_a_known_one_has_a_warning() {
+    let lab = Lab::new().await;
+    let from = |id: &str, from: &str| {
+        format!("Message-ID: <{id}>\r\nFrom: {from}\r\nTo: me@example.com\r\n\r\nhi")
+    };
+    lab.server.change(|s| {
+        s.deliver("INBOX", from("1@x", "Ann Lee <ann@acme.example>"));
+    });
+    lab.start().await;
+    lab.server.change(|s| {
+        s.deliver("INBOX", from("2@x", "Newsletter <hi@shop.example>"));
+        s.deliver("INBOX", from("3@x", "Ann Lee <ann@evil.example>"));
+        s.deliver("INBOX", from("4@x", "Ann Lee <ann@acme.example>"));
+    });
+    lab.settle().await;
+    let warning = async |address: &str| {
+        let sender = db::senders::get(&lab.pool, address).await.unwrap();
+        sender.unwrap().warning
+    };
+    assert_eq!(warning("hi@shop.example").await, None);
+    assert_eq!(warning("ann@acme.example").await, None);
+    let text = warning("ann@evil.example").await.unwrap();
+    assert!(
+        text.ends_with("another address: ann@acme.example"),
+        "{text}"
+    );
+
+    lab.server.change(|s| {
+        s.deliver("INBOX", from("5@x", "Ann Lee <hi@shop.example>"));
+    });
+    lab.settle().await;
+    assert!(
+        warning("hi@shop.example").await.is_some(),
+        "a later name counts too"
+    );
 }
 
 #[tokio::test]

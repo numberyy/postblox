@@ -25,6 +25,11 @@ use crate::ops::{DraftView, Op};
 /// Most rows of one search.
 const MAX_ROWS: i64 = 100;
 
+/// The person sees who the sender looks like. That can be somebody whose mail
+/// a rule hides, so an agent does not.
+const FALSE_SENDER: &str = "this sender looks like somebody whom the person knows, but it has \
+    another address; tell the person before you trust it or answer";
+
 /// Hits that a search compares with the rules before it reads all of them.
 pub(super) const FIRST_CHECKED: i64 = 200;
 
@@ -85,6 +90,8 @@ struct SearchRow {
     attachments: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     new_sender: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_warning: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +126,8 @@ struct MessageRow {
     links_not_shown: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     new_sender: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_warning: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -357,6 +366,7 @@ impl Daemon {
                     account: has_many.then(|| email.to_string()),
                     attachments: hit.attachment_count as usize,
                     new_sender: hit.is_new_sender,
+                    sender_warning: hit.sender_warning.map(|_| FALSE_SENDER),
                 }
             })
             .collect();
@@ -446,8 +456,8 @@ impl Daemon {
             let head = message.head;
             let email = emails.get(&head.account_id).copied().unwrap_or_default();
             let folder = db::folders::get(&self.pool, head.folder_id).await?;
-            let new_sender = self.is_new_sender(&head).await?;
-            let is_hidden = new_sender && self.agents.screen_new_senders;
+            let new_sender = self.new_sender(&head).await?;
+            let is_hidden = new_sender.is_some() && self.agents.screen_new_senders;
             let (attachments, mut links) = match is_hidden {
                 true => (Vec::new(), Vec::new()),
                 false => (
@@ -486,7 +496,10 @@ impl Daemon {
                 attachments: attachments.into_iter().map(attachment_row).collect(),
                 links,
                 links_not_shown,
-                new_sender,
+                new_sender: new_sender.is_some(),
+                sender_warning: new_sender
+                    .and_then(|sender| sender.warning)
+                    .map(|_| FALSE_SENDER),
             });
         }
         let mut answer = json!({"items": rows});
@@ -511,7 +524,7 @@ impl Daemon {
             .ok_or_else(|| RpcError::not_found("the message does not exist"))?;
         if matches!(caller, Caller::Agent(_))
             && self.agents.screen_new_senders
-            && self.is_new_sender(&message.head).await?
+            && self.new_sender(&message.head).await?.is_some()
         {
             return Err(RpcError::denied(SCREENED));
         }

@@ -298,6 +298,8 @@ fn conversation_line(
     ];
     let tag = if app.mail.source.is_search() {
         format!("[{}] ", hit.folder_name)
+    } else if hit.sender_warning.is_some() {
+        "[check] ".into()
     } else if hit.is_new_sender {
         "[new] ".into()
     } else {
@@ -305,7 +307,11 @@ fn conversation_line(
     };
     let tag = cut(&tag, middle);
     middle -= width(&tag);
-    spans.push(Span::styled(tag, theme.active_pane));
+    let tag_style = match hit.sender_warning {
+        Some(_) => theme.error,
+        None => theme.active_pane,
+    };
+    spans.push(Span::styled(tag, tag_style));
     let subject = subject_of(message.subject.as_deref());
     let subject = cut(subject, middle);
     let rest = middle - width(&subject);
@@ -470,6 +476,11 @@ fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<
             "This address is new. Accept or block it: g, New senders",
         );
     }
+    if let Some(warning) = &view.sender_warning {
+        let text = format!("! This can be a false sender: {warning}");
+        let rows = wrap(&text, columns).into_iter();
+        lines.extend(rows.map(|row| Line::styled(text[row].to_string(), theme.error)));
+    }
     lines.push(Line::raw(""));
     let text = view.message.text_body.as_deref().unwrap_or_default();
     let text = text.trim_end();
@@ -539,12 +550,12 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {
             theme,
         ),
         Page::Senders => draw_rows(frame, area, &app.senders, theme, |sender| {
-            format!(
-                "{:>6}  {}  {}",
-                date(sender.since),
-                fit(&sender.address, 34),
-                subject_of(sender.subject.as_deref())
-            )
+            let text = match &sender.warning {
+                Some(warning) => format!("! {warning}"),
+                None => subject_of(sender.subject.as_deref()).to_string(),
+            };
+            let address = fit(&sender.address, 34);
+            format!("{:>6}  {address}  {text}", date(sender.since))
         }),
         Page::Drafts if app.drafts.items.is_empty() => {
             draw_empty(frame, area, "There are no drafts.", theme);
