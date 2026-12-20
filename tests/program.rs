@@ -528,3 +528,27 @@ async fn test_message_survives_the_editor_and_the_end_of_the_terminal() {
     assert_eq!(drafts[0].subject.as_deref(), Some("plan"));
     assert_eq!(drafts[0].text_body.as_deref(), Some("from-the-editor"));
 }
+
+#[tokio::test]
+async fn test_terminal_hears_that_an_agent_waits_and_that_it_ended() {
+    let home = Home::new();
+    add_account(&home).await;
+    let ask = || {
+        let draft = home.run(&["draft", "--to", "ann@example.com", "--subject", "Hi"]);
+        let id = json_of(&draft.stdout)["id"].as_str().unwrap().to_string();
+        let answer = json_of(&home.run(&["send", &id]).stdout);
+        assert_eq!(answer["status"], "pending_approval");
+    };
+    let (waits, ended) = ("]7501;state=blocked:kind=permission", "]7501;state=clear");
+
+    ask();
+    let mut terminal = Terminal::open(home.command(&[]));
+    terminal.sees(waits);
+    terminal.press("An");
+    terminal.sees(ended);
+    ask();
+    terminal.sees(waits);
+    terminal.press("\x03");
+    terminal.sees(ended);
+    assert!(terminal.program.wait().unwrap().success());
+}

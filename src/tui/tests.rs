@@ -292,7 +292,7 @@ fn message_view(hit: &SearchHit) -> MessageView {
     }
 }
 
-fn approval(agent: &str, subject: &str) -> Approval {
+pub(super) fn approval(agent: &str, subject: &str) -> Approval {
     let preview = Preview::Send {
         from: "me@example.com".into(),
         to: vec!["ann@example.com".into()],

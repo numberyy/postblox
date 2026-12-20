@@ -13,6 +13,7 @@ mod paths;
 mod pictures;
 mod rows;
 mod rules;
+mod status;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -95,9 +96,13 @@ pub async fn run(config: TuiConfig) -> Result<(), TuiError> {
     program.pictures = Pictures::ask_terminal();
     let result = program.show().await;
     let saved = program.save_open_message().await;
+    let cleared = match program.reported {
+        Some(_) => stdout().write_all(status::CLEAR.as_bytes()),
+        None => Ok(()),
+    };
     let restored = restore();
     result.and(saved)?;
-    Ok(restored?)
+    Ok(cleared.and(restored)?)
 }
 
 /// The whole terminal, with nothing drawn yet.
@@ -142,6 +147,8 @@ struct Program {
     reading: JoinSet<(PathBuf, Result<Option<RgbImage>, PictureError>)>,
     /// The file to read after that one.
     wanted: Option<PathBuf>,
+    /// What the terminal knows about requests that wait.
+    reported: Option<String>,
 }
 
 impl Program {
@@ -153,6 +160,7 @@ impl Program {
             pictures: Pictures::half_blocks(),
             reading: JoinSet::new(),
             wanted: None,
+            reported: None,
         }
     }
 
@@ -201,6 +209,12 @@ impl Program {
                         (path, picture)
                     });
                 }
+            }
+            let report = status::waiting(self.app.waiting());
+            if report != self.reported {
+                let text = report.as_deref().unwrap_or(status::CLEAR);
+                stdout().write_all(text.as_bytes())?;
+                self.reported = report;
             }
             if must_draw {
                 terminal.draw(|frame| view::draw(frame, &mut self.app))?;
