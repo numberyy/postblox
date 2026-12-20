@@ -71,7 +71,8 @@ pub async fn connect_or_start(
         Err(ClientError::NoDaemon(_)) => {}
         other => return Ok(other?),
     }
-    let log = paths::log(&paths::database()?);
+    let database = paths::database()?;
+    let log = paths::log(&database);
     let failed = |error: std::io::Error| LaunchError::Start(error.to_string());
     let mut daemon = start(&log).map_err(failed)?;
     let deadline = Instant::now() + START_TIMEOUT;
@@ -79,7 +80,13 @@ pub async fn connect_or_start(
         let exited = daemon.try_wait().map_err(failed)?;
         match Client::connect(&socket, role, name).await {
             Err(ClientError::NoDaemon(_)) => {}
-            other => return Ok(other?),
+            other => {
+                let owner = std::fs::read_to_string(paths::lock(&database));
+                end_unless_owner(daemon, &owner.map_err(failed)?)
+                    .await
+                    .map_err(failed)?;
+                return Ok(other?);
+            }
         }
         let has_failed = exited.is_some_and(|status| !status.success());
         if has_failed || Instant::now() > deadline {
@@ -93,6 +100,15 @@ pub async fn connect_or_start(
         if exited.is_some() {
             daemon = start(&log).map_err(failed)?;
         }
+    }
+}
+
+/// End a new process when another one, the `owner` of the lock, became the
+/// daemon. A slow one would take the lock after `postblox stop`.
+async fn end_unless_owner(mut process: Child, owner: &str) -> std::io::Result<()> {
+    match process.id() {
+        Some(id) if id.to_string() != owner => process.kill().await,
+        _ => Ok(()),
     }
 }
 
@@ -112,4 +128,26 @@ fn start(log: &Path) -> std::io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::process::{kill_process, test_kill_process, Pid, Signal};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_new_process_ends_only_when_another_one_is_the_daemon() {
+        for is_owner in [true, false] {
+            let process = Command::new("sleep").arg("60").spawn().unwrap();
+            let id = process.id().unwrap();
+            let owner = if is_owner { id } else { id + 1 };
+            end_unless_owner(process, &owner.to_string()).await.unwrap();
+            let id = Pid::from_raw(id as i32).unwrap();
+            assert_eq!(test_kill_process(id).is_ok(), is_owner);
+            if is_owner {
+                kill_process(id, Signal::KILL).unwrap();
+            }
+        }
+    }
 }
