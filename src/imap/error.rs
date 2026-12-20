@@ -2,55 +2,49 @@
 
 use thiserror::Error;
 
+use crate::net::NetError;
+
 /// Error returned by IMAP transport operations.
 #[derive(Debug, Error)]
 pub enum ImapError {
-    /// Underlying TCP/stream IO failed.
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    /// The connection could not be opened, was lost, or stopped moving.
+    #[error(transparent)]
+    Net(#[from] NetError),
 
-    /// TLS handshake or configuration failed.
-    #[error("tls: {0}")]
-    Tls(String),
-
-    /// IMAP protocol-level failure (greeting, command, or response decode).
+    /// The server answered something that is not valid here.
     #[error("imap protocol: {0}")]
     Protocol(String),
 
-    /// Server rejected `LOGIN` or `AUTHENTICATE`.
-    #[error("auth failed: {0}")]
+    /// The server rejected the user name or the password.
+    #[error("the server did not accept the user name or the password: {0}")]
     Auth(String),
 
-    /// Required IMAP capability is not advertised by the server.
+    /// The server understood the command and answered `NO`.
+    #[error("the server refused: {0}")]
+    Refused(String),
+
+    /// The server does not have a needed capability.
     #[error("unsupported: {0}")]
     Unsupported(String),
 
-    /// `host` is not a valid TLS server name.
-    #[error("invalid server name: {0}")]
-    InvalidName(String),
-
-    /// A stored port value did not fit in a `u16`.
-    #[error("invalid port: {0}")]
-    InvalidPort(i64),
-
-    /// A network phase (connect, TLS, login, or select) exceeded its
-    /// deadline. Distinct from [`ImapError::Io`] so a wedged server is
-    /// retried as a transient fault rather than terminating the worker.
-    #[error("timed out: {0}")]
-    Timeout(String),
+    /// The caller passed a value that IMAP can not carry.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }
 
-impl From<async_imap::error::Error> for ImapError {
-    fn from(e: async_imap::error::Error) -> Self {
-        // Surface the auth-vs-other split so callers can distinguish bad
-        // creds (permanent: stop the worker) from network/server issues
-        // (transient: retry). "authenticat" matches both "authentication"
-        // and "AuthenticationFailed" without the redundant second check.
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("authenticat") {
-            ImapError::Auth(msg)
-        } else {
-            ImapError::Protocol(msg)
-        }
+impl ImapError {
+    /// Whether the connection is still in step with the server after this
+    /// error. Anything else needs a new connection.
+    pub fn keeps_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused(_) | Self::Unsupported(_) | Self::InvalidRequest(_)
+        )
+    }
+}
+
+impl From<std::io::Error> for ImapError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Net(NetError::Io(error))
     }
 }

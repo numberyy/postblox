@@ -1,178 +1,210 @@
-//! CRUD for the `drafts` table.
+//! The `drafts` table: messages that are not sent yet.
 //!
-//! Backs the TUI composer and the MCP `draft.*` tools: in-progress
-//! messages persist between restarts and can be remote-anchored
-//! (`remote_folder_id` / `remote_uid`) once IMAP `APPEND` succeeds.
-//! `in_reply_to_msg` links replies to the source message; the raw
-//! `In-Reply-To` and `References` headers ride alongside so the
-//! eventual MIME builder can emit RFC 5322 §3.6.4 threading without
-//! re-deriving them.
+//! A draft keeps one `Message-ID` for life. [`Draft::send_state`] is the
+//! claim that stops a second send: only [`claim_for_sending`] sets it, and
+//! a claimed draft can not be changed.
 
-use serde::Deserialize;
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, SqliteExecutor, SqlitePool, Transaction};
 
 use crate::db::DbError;
-use crate::models::{AccountId, AddressList, Draft, DraftId, MessageId};
+use crate::models::{AccountId, AddressList, Draft, DraftId, MessageId, SendState};
 
-/// Input record for [`create`]: every column needed to insert a new
-/// row into the `drafts` table.
-#[derive(Debug, Clone, Deserialize)]
-pub struct NewDraft {
-    /// Account the draft will be sent from.
-    pub account_id: AccountId,
-    /// Local message this draft replies to, if any.
-    pub in_reply_to_msg: Option<MessageId>,
-    /// `To` recipients.
+/// Content of a draft.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DraftContent {
+    /// `To` addresses.
     pub to_addrs: AddressList,
-    /// `Cc` recipients.
+    /// `Cc` addresses.
     pub cc_addrs: AddressList,
-    /// `Bcc` recipients.
+    /// `Bcc` addresses.
     pub bcc_addrs: AddressList,
-    /// `Subject` header value.
+    /// Subject line.
     pub subject: Option<String>,
-    /// Plain-text body.
+    /// Text of the message.
     pub text_body: Option<String>,
-    /// HTML body.
-    pub html_body: Option<String>,
-    /// `In-Reply-To` header for outbound threading.
-    #[serde(default)]
+}
+
+/// Message that a new draft answers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplyTo {
+    /// Local id of that message.
+    pub message: Option<MessageId>,
+    /// `In-Reply-To` header.
     pub in_reply_to: Option<String>,
-    /// `References` header for outbound threading.
-    #[serde(default)]
-    pub references_header: Option<String>,
+    /// `References` header.
+    pub references: Option<String>,
 }
 
 macro_rules! cols {
     () => {
-        "\
-    id, account_id, in_reply_to_msg, to_addrs, cc_addrs, bcc_addrs, subject, \
-    text_body, html_body, in_reply_to, references_header, remote_folder_id, \
-    remote_uid, created_at, updated_at"
+        cols!("text_body")
+    };
+    ($text:literal) => {
+        concat!(
+            "id, account_id, in_reply_to_msg, to_addrs, cc_addrs, bcc_addrs, subject, ",
+            $text,
+            ", in_reply_to, references_header, message_id_header, send_state, \
+             created_by, created_at, updated_at"
+        )
     };
 }
 
-/// Insert a new draft row and return the persisted record.
+/// Insert a draft.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the insert fails — typically a FK
-/// violation when `account_id` (or `in_reply_to_msg`) is unknown, or
-/// any other SQLite error.
-pub async fn create(pool: &SqlitePool, new: &NewDraft) -> Result<Draft, DbError> {
-    let id = DraftId::new();
+/// Returns [`DbError::Sqlx`] if the insert fails, for example for an
+/// unknown account.
+pub async fn create(
+    executor: impl SqliteExecutor<'_>,
+    account_id: AccountId,
+    reply_to: &ReplyTo,
+    content: &DraftContent,
+    message_id: &str,
+    created_by: &str,
+) -> Result<Draft, DbError> {
     let q = concat!(
         "INSERT INTO drafts \
-         (id, account_id, in_reply_to_msg, to_addrs, cc_addrs, bcc_addrs, \
-          subject, text_body, html_body, in_reply_to, references_header) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ",
+         (id, account_id, in_reply_to_msg, in_reply_to, references_header, to_addrs, \
+          cc_addrs, bcc_addrs, subject, text_body, message_id_header, created_by) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ",
+        cols!()
+    );
+    Ok(sqlx::query_as(q)
+        .bind(DraftId::new())
+        .bind(account_id)
+        .bind(reply_to.message)
+        .bind(&reply_to.in_reply_to)
+        .bind(&reply_to.references)
+        .bind(&content.to_addrs)
+        .bind(&content.cc_addrs)
+        .bind(&content.bcc_addrs)
+        .bind(&content.subject)
+        .bind(&content.text_body)
+        .bind(message_id)
+        .bind(created_by)
+        .fetch_one(executor)
+        .await?)
+}
+
+/// Replace the content of a draft and name who wrote it. Returns `None` when
+/// the draft is gone or is being sent.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn update(
+    executor: impl SqliteExecutor<'_>,
+    id: DraftId,
+    content: &DraftContent,
+    created_by: &str,
+) -> Result<Option<Draft>, DbError> {
+    let q = concat!(
+        "UPDATE drafts SET to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, text_body=?, \
+         created_by=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+         WHERE id=? AND send_state IS NULL RETURNING ",
+        cols!()
+    );
+    Ok(sqlx::query_as(q)
+        .bind(&content.to_addrs)
+        .bind(&content.cc_addrs)
+        .bind(&content.bcc_addrs)
+        .bind(&content.subject)
+        .bind(&content.text_body)
+        .bind(created_by)
+        .bind(id)
+        .fetch_optional(executor)
+        .await?)
+}
+
+/// Claim a draft for sending. Returns `None` when it is gone or already
+/// claimed. `resend` also claims a draft whose last result is unknown.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn claim_for_sending(
+    executor: impl SqliteExecutor<'_>,
+    id: DraftId,
+    resend: bool,
+) -> Result<Option<Draft>, DbError> {
+    let q = concat!(
+        "UPDATE drafts SET send_state = 'sending' \
+         WHERE id = ? AND (send_state IS NULL OR (? AND send_state = 'unknown')) RETURNING ",
         cols!()
     );
     Ok(sqlx::query_as(q)
         .bind(id)
-        .bind(new.account_id)
-        .bind(new.in_reply_to_msg)
-        .bind(&new.to_addrs)
-        .bind(&new.cc_addrs)
-        .bind(&new.bcc_addrs)
-        .bind(&new.subject)
-        .bind(&new.text_body)
-        .bind(&new.html_body)
-        .bind(&new.in_reply_to)
-        .bind(&new.references_header)
-        .fetch_one(pool)
+        .bind(resend)
+        .fetch_optional(executor)
         .await?)
 }
 
-/// Borrowed patch applied by [`update`] and [`update_tx`].
-#[derive(Debug, Clone)]
-pub struct DraftPatch<'a> {
-    /// New `To` recipients.
-    pub to_addrs: &'a AddressList,
-    /// New `Cc` recipients.
-    pub cc_addrs: &'a AddressList,
-    /// New `Bcc` recipients.
-    pub bcc_addrs: &'a AddressList,
-    /// New `Subject`, or `None` to clear.
-    pub subject: Option<&'a str>,
-    /// New plain-text body, or `None` to clear.
-    pub text_body: Option<&'a str>,
-    /// New HTML body, or `None` to clear.
-    pub html_body: Option<&'a str>,
-}
-
-/// Apply a patch to a draft and return the updated row, or `Ok(None)`
-/// if no row matched the id.
+/// Record the result of a send: `None` when the message was not sent.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id is
-/// reported as `Ok(None)`, not an error.
-pub async fn update(
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn set_send_state(
     pool: &SqlitePool,
     id: DraftId,
-    patch: &DraftPatch<'_>,
-) -> Result<Option<Draft>, DbError> {
-    let q = concat!(
-        "UPDATE drafts SET to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, \
-         text_body=?, html_body=?, \
-         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? RETURNING ",
-        cols!()
-    );
-    Ok(sqlx::query_as(q)
-        .bind(patch.to_addrs)
-        .bind(patch.cc_addrs)
-        .bind(patch.bcc_addrs)
-        .bind(patch.subject)
-        .bind(patch.text_body)
-        .bind(patch.html_body)
+    state: Option<SendState>,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE drafts SET send_state = ? WHERE id = ?")
+        .bind(state)
         .bind(id)
-        .fetch_optional(pool)
-        .await?)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
-/// Transactional variant of [`update`].
+/// Drafts that were being sent when the daemon stopped have an unknown
+/// result.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id is
-/// reported as `Ok(None)`, not an error.
-pub async fn update_tx(
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn release_interrupted(pool: &SqlitePool) -> Result<(), DbError> {
+    sqlx::query("UPDATE drafts SET send_state = 'unknown' WHERE send_state = 'sending'")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Delete the draft with this `Message-ID` if its result was unknown or if it
+/// was the only copy: its message is on the server.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the delete fails.
+pub async fn delete_if_sent(
     tx: &mut Transaction<'_, Sqlite>,
-    id: DraftId,
-    patch: &DraftPatch<'_>,
-) -> Result<Option<Draft>, DbError> {
-    let q = concat!(
-        "UPDATE drafts SET to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, \
-         text_body=?, html_body=?, \
-         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? RETURNING ",
-        cols!()
-    );
-    Ok(sqlx::query_as(q)
-        .bind(patch.to_addrs)
-        .bind(patch.cc_addrs)
-        .bind(patch.bcc_addrs)
-        .bind(patch.subject)
-        .bind(patch.text_body)
-        .bind(patch.html_body)
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?)
+    account_id: AccountId,
+    message_id: &str,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(
+        "DELETE FROM drafts \
+         WHERE account_id = ? AND message_id_header = ? AND send_state IN ('unknown', 'sent')",
+    )
+    .bind(account_id)
+    .bind(message_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
-/// Look up a draft by id; `Ok(None)` if missing.
+/// Look up a draft.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
-/// row is reported as `Ok(None)`, not an error.
-pub async fn get(pool: &SqlitePool, id: DraftId) -> Result<Option<Draft>, DbError> {
+/// Returns [`DbError::Sqlx`] if the query or row decode fails.
+pub async fn get(executor: impl SqliteExecutor<'_>, id: DraftId) -> Result<Option<Draft>, DbError> {
     let q = concat!("SELECT ", cols!(), " FROM drafts WHERE id = ?");
-    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(executor).await?)
 }
 
-/// List drafts for an account, most-recently updated first.
+/// List the drafts of an account, last changed first. Each has only the
+/// start of its text.
 ///
 /// # Errors
 ///
@@ -183,137 +215,160 @@ pub async fn list_by_account(
 ) -> Result<Vec<Draft>, DbError> {
     let q = concat!(
         "SELECT ",
-        cols!(),
-        " FROM drafts WHERE account_id = ? ORDER BY updated_at DESC"
+        cols!("substr(text_body, 1, 1000) AS text_body"),
+        " FROM drafts WHERE account_id = ? ORDER BY updated_at DESC LIMIT 1000"
     );
     Ok(sqlx::query_as(q).bind(account_id).fetch_all(pool).await?)
 }
 
-/// Delete a draft by id. Returns `true` if a row was removed.
+/// Number of drafts that agents wrote.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the delete fails. A missing row is
-/// reported as `Ok(false)`, not an error.
+/// Returns [`DbError::Sqlx`] if the query fails.
+pub async fn count_of_agents(pool: &SqlitePool) -> Result<i64, DbError> {
+    let q = "SELECT count(*) FROM drafts WHERE created_by LIKE 'agent:%'";
+    Ok(sqlx::query_scalar(q).fetch_one(pool).await?)
+}
+
+/// Delete a draft, unless it is being sent.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the delete fails.
 pub async fn delete(pool: &SqlitePool, id: DraftId) -> Result<bool, DbError> {
-    let r = sqlx::query("DELETE FROM drafts WHERE id = ?")
+    let result = sqlx::query("DELETE FROM drafts WHERE id = ? AND send_state IS NOT 'sending'")
         .bind(id)
         .execute(pool)
         .await?;
-    Ok(r.rows_affected() > 0)
+    Ok(result.rows_affected() > 0)
+}
+
+/// Delete a draft that was sent.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the delete fails.
+pub async fn delete_sent(pool: &SqlitePool, id: DraftId) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM drafts WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn test_draft(pool: &SqlitePool, account_id: AccountId) -> Draft {
+    let content = DraftContent {
+        to_addrs: AddressList::from(["bob@example.com"]),
+        subject: Some("Hi".into()),
+        text_body: Some("Hello".into()),
+        ..DraftContent::default()
+    };
+    let message_id = format!("{}@example.com", uuid::Uuid::new_v4());
+    create(
+        pool,
+        account_id,
+        &ReplyTo::default(),
+        &content,
+        &message_id,
+        "user",
+    )
+    .await
+    .unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+    use crate::db::{test_account, test_pool};
 
-    async fn account(pool: &SqlitePool) -> AccountId {
-        crate::db::accounts::create(
-            pool,
-            &crate::db::accounts::NewAccount {
-                email: format!("u-{}@x.com", Uuid::new_v4()),
-                display_name: None,
-                auth_kind: crate::models::AuthKind::Password,
-                imap_host: "i".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
-        )
-        .await
-        .unwrap()
-        .id
-    }
-
-    fn sample(account_id: AccountId) -> NewDraft {
-        NewDraft {
-            account_id,
-            in_reply_to_msg: None,
-            to_addrs: AddressList::from(vec!["bob@x.com"]),
-            cc_addrs: AddressList::default(),
-            bcc_addrs: AddressList::default(),
-            subject: Some("Hi".into()),
-            text_body: Some("Hello".into()),
-            html_body: None,
-            in_reply_to: None,
-            references_header: None,
-        }
+    #[tokio::test]
+    async fn test_update_replaces_the_content() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let draft = test_draft(&pool, account).await;
+        let content = DraftContent {
+            subject: Some("New".into()),
+            ..DraftContent::default()
+        };
+        let updated = update(&pool, draft.id, &content, "user")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.subject.as_deref(), Some("New"));
+        assert_eq!(updated.to_addrs, AddressList::default());
+        assert_eq!(updated.message_id_header, draft.message_id_header);
+        assert_eq!(get(&pool, draft.id).await.unwrap().unwrap(), updated);
+        assert!(update(&pool, DraftId::new(), &content, "user")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
-    async fn test_create_get() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let d = create(&pool, &sample(a)).await.unwrap();
-        assert_eq!(d.subject.as_deref(), Some("Hi"));
-        assert!(d.remote_uid.is_none());
-        let got = get(&pool, d.id).await.unwrap().unwrap();
-        assert_eq!(got, d);
+    async fn test_claim_for_sending_works_once_and_freezes_the_draft() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let id = test_draft(&pool, account).await.id;
+
+        assert!(claim_for_sending(&pool, id, false).await.unwrap().is_some());
+        assert!(claim_for_sending(&pool, id, true).await.unwrap().is_none());
+        let change = update(&pool, id, &DraftContent::default(), "user")
+            .await
+            .unwrap();
+        assert!(change.is_none());
+        assert!(!delete(&pool, id).await.unwrap());
+
+        set_send_state(&pool, id, None).await.unwrap();
+        assert!(claim_for_sending(&pool, id, false).await.unwrap().is_some());
     }
 
     #[tokio::test]
-    async fn test_update_changes_fields_and_updated_at() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let d = create(&pool, &sample(a)).await.unwrap();
+    async fn test_interrupted_send_needs_an_explicit_resend() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let id = test_draft(&pool, account).await.id;
+        claim_for_sending(&pool, id, false).await.unwrap();
+
+        release_interrupted(&pool).await.unwrap();
+
+        assert!(claim_for_sending(&pool, id, false).await.unwrap().is_none());
+        assert!(claim_for_sending(&pool, id, true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_delete_if_sent_only_removes_an_unknown_result() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let draft = test_draft(&pool, account).await;
+        let message_id = draft.message_id_header.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        assert!(!delete_if_sent(&mut tx, account, &message_id).await.unwrap());
+        tx.commit().await.unwrap();
+
+        set_send_state(&pool, draft.id, Some(SendState::Unknown))
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(delete_if_sent(&mut tx, account, &message_id).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(get(&pool, draft.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_by_account_last_changed_first() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let first = test_draft(&pool, account).await;
+        test_draft(&pool, account).await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let to = AddressList::from(vec!["c@x.com"]);
-        let cc = AddressList::default();
-        let bcc = AddressList::default();
-        let updated = update(
-            &pool,
-            d.id,
-            &DraftPatch {
-                to_addrs: &to,
-                cc_addrs: &cc,
-                bcc_addrs: &bcc,
-                subject: Some("New subject"),
-                text_body: Some("Body 2"),
-                html_body: None,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(updated.subject.as_deref(), Some("New subject"));
-        assert_eq!(updated.to_addrs, AddressList::from(vec!["c@x.com"]));
-        assert!(updated.updated_at >= d.updated_at);
-    }
-
-    #[tokio::test]
-    async fn test_update_unknown_returns_none() {
-        let pool = crate::db::test_pool().await;
-        let empty = AddressList::default();
-        let res = update(
-            &pool,
-            DraftId::new(),
-            &DraftPatch {
-                to_addrs: &empty,
-                cc_addrs: &empty,
-                bcc_addrs: &empty,
-                subject: None,
-                text_body: None,
-                html_body: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(res.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_list_orders_by_updated_desc() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let first = create(&pool, &sample(a)).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let second = create(&pool, &sample(a)).await.unwrap();
-        let listed = list_by_account(&pool, a).await.unwrap();
-        assert_eq!(listed[0].id, second.id);
-        assert_eq!(listed[1].id, first.id);
+        update(&pool, first.id, &DraftContent::default(), "user")
+            .await
+            .unwrap();
+        let listed = list_by_account(&pool, account).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, first.id);
     }
 }

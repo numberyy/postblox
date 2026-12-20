@@ -1,16 +1,396 @@
-//! Daemon-side glue used by the `postbloxd` binary.
+//! The daemon: it owns the database and the mail connections, and answers
+//! the requests of the TUI, the command line and the MCP bridge.
 //!
-//! The IPC layer is generic over a [`crate::ipc::Dispatcher`]. This
-//! module supplies the concrete dispatcher that maps protocol op
-//! strings to `db::*` calls and publishes Hub events on writes.
-//!
-//! Kept in `lib.rs` so integration tests in `tests/` can exercise the
-//! same dispatcher the binary uses.
+//! - [`accounts`] — sign in, credentials, the screener.
+//! - [`mail`] — reading for the person, [`agent`] — reading for agents.
+//! - [`drafts`] — drafts and their files.
+//! - [`changes`] — everything that changes mail on the server, and the
+//!   approvals for it. [`policy`] decides what needs an approval.
 
-pub mod dispatcher;
-pub mod op;
+mod accounts;
+mod agent;
+mod changes;
+mod drafts;
+mod mail;
+mod policy;
+#[cfg(test)]
+mod tests;
 
-pub use dispatcher::{
-    worker_manager_with_idle_config, DaemonDispatcher, DaemonServices, DispatcherInitError,
-};
-pub use op::{Op, ParseOpError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use tokio::sync::Mutex;
+use tokio_util::task::TaskTracker;
+
+use crate::config::AgentsConfig;
+use crate::db::{self, audit::NewAuditEntry, search::Query, DbError};
+use crate::imap::ImapConnector;
+use crate::ipc::{Caller, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
+use crate::models::{Account, AccountId, Action, Effect, Rule};
+use crate::net::NetError;
+use crate::oauth::google::GoogleOAuth;
+use crate::ops::{Op, Role, Welcome};
+use crate::secrets::SecretStore;
+use crate::smtp::{SmtpError, SmtpSubmitter};
+use crate::sync::{SyncConfig, SyncError, SyncManager};
+
+use accounts::Credentials;
+
+/// How long [`Daemon::stop`] waits for requests, such as a message that is
+/// being sent.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Decided requests that the person sees below the waiting ones.
+const DECIDED_SHOWN: i64 = 20;
+
+/// What the daemon works with. Tests replace the network parts.
+pub struct Services {
+    /// Database.
+    pub pool: SqlitePool,
+    /// The same database, opened read-only for the SQL of agents.
+    pub read_pool: SqlitePool,
+    /// Events.
+    pub hub: Hub,
+    /// Passwords and tokens.
+    pub secrets: Arc<dyn SecretStore>,
+    /// Google sign-in.
+    pub oauth: Arc<dyn GoogleOAuth>,
+    /// Reading and changing mail.
+    pub imap: Arc<dyn ImapConnector>,
+    /// Sending mail.
+    pub smtp: Arc<dyn SmtpSubmitter>,
+    /// Times of the sync.
+    pub sync: SyncConfig,
+    /// Limits for agents.
+    pub agents: AgentsConfig,
+}
+
+/// The running daemon.
+pub struct Daemon {
+    pool: SqlitePool,
+    read_pool: SqlitePool,
+    hub: Hub,
+    credentials: Arc<Credentials>,
+    imap: Arc<dyn ImapConnector>,
+    smtp: Arc<dyn SmtpSubmitter>,
+    sync: SyncManager,
+    agents: AgentsConfig,
+    /// Requests and approved changes that run.
+    running: TaskTracker,
+    /// Held while a request of an agent is compared with the limits.
+    admission: Mutex<()>,
+}
+
+impl Daemon {
+    /// Clean up after the last run and start the sync of all accounts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError::Db`] if the database can not be read.
+    pub async fn start(services: Services) -> Result<Arc<Self>, SyncError> {
+        let credentials = Arc::new(Credentials::new(
+            services.pool.clone(),
+            services.secrets,
+            services.oauth,
+        ));
+        let sync = SyncManager::new(
+            services.pool.clone(),
+            services.hub.clone(),
+            services.imap.clone(),
+            credentials.clone(),
+            services.sync,
+        );
+        db::drafts::release_interrupted(&services.pool).await?;
+        db::approvals::fail_interrupted(&services.pool).await?;
+        sync.start_all().await?;
+        Ok(Arc::new(Self {
+            pool: services.pool,
+            read_pool: services.read_pool,
+            hub: services.hub,
+            credentials,
+            imap: services.imap,
+            smtp: services.smtp,
+            sync,
+            agents: services.agents,
+            running: TaskTracker::new(),
+            admission: Mutex::new(()),
+        }))
+    }
+
+    /// Wait for running requests, then close the mail connections.
+    pub async fn stop(&self) {
+        self.running.close();
+        if tokio::time::timeout(STOP_TIMEOUT, self.running.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("stopped before all requests ended");
+        }
+        self.sync.stop_all().await;
+    }
+
+    async fn run(self: &Arc<Self>, caller: &Caller, op: Op) -> Result<Value, RpcError> {
+        if let Caller::Agent(name) = caller {
+            return self.run_for_agent(name, op).await;
+        }
+        match op {
+            Op::AccountList {} => reply(db::accounts::list(&self.pool).await?),
+            Op::AccountAdd {
+                account,
+                credential,
+            } => reply(self.add_account(*account, credential).await?),
+            Op::AccountSetCredential {
+                account_id,
+                credential,
+            } => reply(self.set_credential(account_id, credential).await?),
+            Op::AccountRemove { account_id } => reply(self.remove_account(account_id).await?),
+            Op::AccountSync { account } => {
+                let accounts = self.accounts(caller, account.as_deref()).await?;
+                reply(self.sync_now(&accounts).await?)
+            }
+            Op::FolderList {} => {
+                let accounts = db::accounts::list(&self.pool).await?;
+                reply(self.folders(&accounts).await?)
+            }
+            Op::ConversationList {
+                folder_id,
+                limit,
+                offset,
+            } => reply(self.conversations(folder_id, limit, offset).await?),
+            Op::MessageSearch {
+                query,
+                limit,
+                offset,
+            } => {
+                let query = Query::parse(&query).map_err(RpcError::bad_args)?;
+                reply(db::search::search(&self.pool, &query, limit, offset).await?)
+            }
+            Op::MessageGet { id } => reply(self.message_view(id).await?),
+            Op::ThreadGet { id } => reply(self.thread(id).await?),
+            Op::MessagePrepare { id, kind } => reply(self.prepare(id, kind).await?),
+            Op::AttachmentGet { id } => reply(self.attachment(caller, id).await?),
+            Op::AttachmentExport { id, destination } => {
+                reply(self.export_attachment(id, &destination).await?)
+            }
+            Op::SenderList { state } => reply(db::senders::list(&self.pool, state).await?),
+            Op::SenderDecide { address, state } => {
+                reply(self.decide_sender(&address, state).await?)
+            }
+            Op::ApprovalList { state } => {
+                let limit = changes::MAX_PENDING + DECIDED_SHOWN;
+                reply(db::approvals::list(&self.pool, state, limit).await?)
+            }
+            Op::ApprovalDecide { id, approve } => reply(self.decide_approval(id, approve).await?),
+            Op::RuleList {} => reply(db::rules::list(&self.pool).await?),
+            Op::RuleCreate { rule } => {
+                rule.check().map_err(RpcError::bad_args)?;
+                reply(db::rules::create(&self.pool, &rule).await?)
+            }
+            Op::RuleDelete { id } => match db::rules::delete(&self.pool, id).await? {
+                true => reply(()),
+                false => Err(RpcError::not_found("the rule does not exist")),
+            },
+            Op::AuditList { limit } => reply(db::audit::list_recent(&self.pool, limit).await?),
+            Op::DraftCreate {
+                account,
+                reply: source,
+                content,
+            } => {
+                let draft = self
+                    .create_draft(caller, account.as_deref(), source, content)
+                    .await?;
+                reply(draft)
+            }
+            Op::DraftUpdate { id, content } => reply(self.update_draft(caller, id, content).await?),
+            Op::DraftDelete { id } => reply(self.delete_draft(caller, id).await?),
+            Op::DraftList { account } => reply(self.drafts(caller, account.as_deref()).await?),
+            Op::DraftGet { id } => reply(self.draft(caller, id).await?),
+            Op::Change(change) => self.request_change(caller, &change).await,
+            Op::SessionOpen { .. } => Err(RpcError::bad_args("the session is already open")),
+            Op::MailAccounts {}
+            | Op::MailSearch { .. }
+            | Op::MailRead { .. }
+            | Op::ApprovalGet { .. }
+            | Op::SqlQuery { .. }
+            | Op::SqlSchema {} => Err(RpcError::denied("this operation is for agents")),
+        }
+    }
+
+    /// The accounts that a caller can see, or the one that they name by id
+    /// or address. An account with a `read` rule of `deny` does not exist for
+    /// the agent.
+    async fn accounts(
+        &self,
+        caller: &Caller,
+        name: Option<&str>,
+    ) -> Result<Vec<Account>, RpcError> {
+        let mut accounts = db::accounts::list(&self.pool).await?;
+        if let Caller::Agent(agent) = caller {
+            let rules = db::rules::list(&self.pool).await?;
+            accounts.retain(|account| is_visible(&rules, agent, account.id));
+        }
+        if let Some(name) = name {
+            accounts.retain(|account| {
+                account.email.eq_ignore_ascii_case(name) || account.id.to_string() == name
+            });
+            if accounts.is_empty() {
+                return Err(RpcError::not_found(format!("there is no account '{name}'")));
+            }
+        }
+        Ok(accounts)
+    }
+
+    async fn audit(&self, caller: &Caller, action: &str, target: Option<String>, details: Value) {
+        let entry = NewAuditEntry {
+            actor: actor(caller),
+            action: action.into(),
+            target,
+            details,
+        };
+        if let Err(error) = db::audit::record(&self.pool, &entry).await {
+            tracing::error!(%error, action, "could not write the audit log");
+        }
+    }
+}
+
+fn is_visible(rules: &[Rule], agent: &str, account: AccountId) -> bool {
+    policy::decide(rules, agent, Action::Read, account, &[]) != Effect::Deny
+}
+
+/// Name of a caller in the audit log and in drafts.
+fn actor(caller: &Caller) -> String {
+    match caller {
+        Caller::Owner => "user".into(),
+        Caller::Agent(name) => format!("agent:{name}"),
+    }
+}
+
+fn reply(data: impl Serialize) -> Result<Value, RpcError> {
+    serde_json::to_value(data).map_err(RpcError::internal)
+}
+
+#[async_trait::async_trait]
+impl Dispatcher for Daemon {
+    async fn dispatch(
+        self: Arc<Self>,
+        session: &Session,
+        op: String,
+        args: Value,
+    ) -> Result<Value, RpcError> {
+        let op: Op = serde_json::from_value(json!({"op": op, "args": args}))
+            .map_err(|error| RpcError::bad_args(error.to_string()))?;
+        if let Op::SessionOpen {
+            role,
+            name,
+            version,
+        } = op
+        {
+            let caller = match role {
+                Role::Owner => Caller::Owner,
+                Role::Agent => Caller::Agent(agent_name(&name)),
+            };
+            tracing::debug!(?caller, version, "session");
+            return match session.set(caller) {
+                Ok(()) => reply(Welcome {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                }),
+                Err(_) => Err(RpcError::bad_args("the session is already open")),
+            };
+        }
+        let caller = session
+            .get()
+            .cloned()
+            .ok_or_else(|| RpcError::bad_args("the first request must be session.open"))?;
+        if matches!(op, Op::ApprovalGet { .. }) {
+            // It only waits, so it must not hold up the end of the daemon.
+            return self.run(&caller, op).await;
+        }
+        // A request runs to its end, also when the client goes away. Half a
+        // change is worse than an answer that nobody reads.
+        let daemon = self.clone();
+        let request = async move { daemon.run(&caller, op).await };
+        let answer = self.running.spawn(request).await;
+        answer.map_err(RpcError::internal)?
+    }
+
+    async fn may_hear(&self, session: &Session, topic: Topic, data: &Value) -> bool {
+        let caller = match session.get() {
+            Some(Caller::Owner) => return true,
+            Some(agent) if topic == Topic::MailNew => agent,
+            _ => return false,
+        };
+        match data["account_id"].as_str() {
+            Some(account) => self.accounts(caller, Some(account)).await.is_ok(),
+            None => data.is_null(),
+        }
+    }
+}
+
+/// A name that is safe to show and to compare. It is one word, so that a rule
+/// can name it.
+fn agent_name(name: &str) -> String {
+    let name = crate::mail::text::clean_line(name).to_lowercase();
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let name: String = words.join("-").chars().take(64).collect();
+    if name.is_empty() {
+        "unknown".into()
+    } else {
+        name
+    }
+}
+
+impl From<DbError> for RpcError {
+    fn from(error: DbError) -> Self {
+        tracing::error!(%error, "database");
+        Self::internal(error)
+    }
+}
+
+impl From<SyncError> for RpcError {
+    fn from(error: SyncError) -> Self {
+        use crate::imap::ImapError;
+        let code = match &error {
+            SyncError::UnknownAccount | SyncError::NotFound(_) => ErrorCode::NotFound,
+            SyncError::MissingCredentials | SyncError::Imap(ImapError::Auth(_)) => {
+                ErrorCode::AuthFailed
+            }
+            SyncError::NotConnected(_)
+            | SyncError::Busy
+            | SyncError::TimedOut
+            | SyncError::Imap(ImapError::Net(_)) => ErrorCode::Offline,
+            SyncError::FolderRebuilt(_) => ErrorCode::Conflict,
+            SyncError::Imap(ImapError::Refused(_) | ImapError::Unsupported(_)) => {
+                ErrorCode::Refused
+            }
+            SyncError::Imap(ImapError::InvalidRequest(_)) => ErrorCode::BadArgs,
+            SyncError::Imap(ImapError::Protocol(_))
+            | SyncError::Credential(_)
+            | SyncError::Attachment(_)
+            | SyncError::Defect(_)
+            | SyncError::Db(_) => ErrorCode::Internal,
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+impl From<NetError> for RpcError {
+    fn from(error: NetError) -> Self {
+        SmtpError::from(error).into()
+    }
+}
+
+impl From<SmtpError> for RpcError {
+    fn from(error: SmtpError) -> Self {
+        let code = match &error {
+            SmtpError::Auth(_) => ErrorCode::AuthFailed,
+            SmtpError::InvalidRequest(_) | SmtpError::InvalidConfig(_) => ErrorCode::BadArgs,
+            SmtpError::Transient(_) => ErrorCode::Offline,
+            SmtpError::Rejected(_) => ErrorCode::Refused,
+            SmtpError::Unknown(_) => ErrorCode::SendUnknown,
+        };
+        Self::new(code, error.to_string())
+    }
+}

@@ -1,0 +1,1174 @@
+//! Tests of the whole program without a terminal and without a daemon: keys
+//! go in, requests and pictures come out.
+
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use serde::Serialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::app::{App, Call, Errand};
+use super::theme::ThemeName;
+use super::view;
+use crate::db::folders::FolderCounts;
+use crate::db::search::SearchHit;
+use crate::db::senders::Sender;
+use crate::ipc::{Event, Topic};
+use crate::mail::ReplyKind;
+use crate::models::{
+    Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
+    AttachmentId, AuthKind, Draft, DraftId, Folder, FolderId, FolderRole, Message, MessageId,
+    MessageSummary, SendState, SenderState, SyncStatus, ThreadId, TransportSecurity,
+};
+use crate::ops::{AttachmentView, Change, DraftView, FolderView, MessageView, Op, Preview};
+
+pub(super) fn account(email: &str) -> Account {
+    Account {
+        id: AccountId::new(),
+        email: email.into(),
+        display_name: None,
+        auth_kind: AuthKind::Password,
+        imap_host: "imap.example.com".into(),
+        imap_port: 993,
+        imap_security: TransportSecurity::Tls,
+        smtp_host: "smtp.example.com".into(),
+        smtp_port: 465,
+        smtp_security: TransportSecurity::Tls,
+        tls_fingerprint: None,
+        username: None,
+        server_saves_sent: false,
+        secret_ref: None,
+        last_synced_at: None,
+        sync_status: SyncStatus::Idle,
+        sync_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+/// The program with one account, three folders, and a pretended daemon.
+struct Lab {
+    app: App,
+    account: Account,
+    folders: Vec<FolderView>,
+    hits: Vec<SearchHit>,
+    approvals: Vec<Approval>,
+    senders: Vec<Sender>,
+    drafts: Vec<DraftView>,
+    /// Requests that were not answered.
+    calls: Vec<Call>,
+}
+
+impl Lab {
+    /// `subjects` from new to old, one minute apart.
+    fn new(subjects: &[&str]) -> Self {
+        let account = account("me@example.com");
+        let folders: Vec<FolderView> = [
+            ("INBOX", FolderRole::Inbox),
+            ("Archive", FolderRole::Archive),
+            ("Trash", FolderRole::Trash),
+            ("Drafts", FolderRole::Drafts),
+        ]
+        .map(|(name, role)| FolderView {
+            folder: Folder {
+                id: FolderId::new(),
+                account_id: account.id,
+                name: name.into(),
+                delimiter: "/".into(),
+                role,
+                uid_validity: None,
+                uid_next: None,
+                highest_modseq: None,
+                selectable: true,
+                created_at: Utc::now(),
+            },
+            counts: FolderCounts {
+                total: 0,
+                unread: 0,
+            },
+        })
+        .into();
+        let inbox = folders[0].folder.id;
+        let hits = subjects
+            .iter()
+            .enumerate()
+            .map(|(index, subject)| hit(account.id, inbox, subject, index as i64))
+            .collect();
+        let mut lab = Self {
+            app: App::new(ThemeName::Dark, Instant::now()),
+            account,
+            folders,
+            hits,
+            approvals: Vec::new(),
+            senders: Vec::new(),
+            drafts: Vec::new(),
+            calls: Vec::new(),
+        };
+        lab.app.connected();
+        lab.answer();
+        lab
+    }
+
+    /// Answer all requests that only read. The others wait in `calls`.
+    fn answer(&mut self) {
+        while !self.app.calls.is_empty() {
+            for call in std::mem::take(&mut self.app.calls) {
+                match self.read(&call.op) {
+                    Some(data) => self.app.on_answer(call.then, Ok(data)),
+                    None => self.calls.push(call),
+                }
+            }
+        }
+        self.screen();
+    }
+
+    /// Answer the newest request that waits.
+    fn reply(&mut self, answer: Result<Value, &str>) {
+        let call = self.calls.pop().expect("a request waits");
+        let answer = answer.map_err(str::to_string);
+        self.app.on_answer(call.then, answer);
+        self.answer();
+    }
+
+    /// Answer a save with a draft to this address.
+    fn reply_draft(&mut self, to: &str) -> DraftView {
+        let view = draft(self.account.id, to);
+        self.reply(Ok(serde_json::to_value(&view).unwrap()));
+        view
+    }
+
+    fn pop(&mut self) -> Option<Op> {
+        self.calls.pop().map(|call| call.op)
+    }
+
+    /// Let the list load what changed.
+    fn wait(&mut self) {
+        self.app.now += Duration::from_secs(1);
+        self.app.on_tick();
+        self.answer();
+    }
+
+    fn read(&self, op: &Op) -> Option<Value> {
+        fn json(data: impl Serialize) -> Option<Value> {
+            Some(serde_json::to_value(data).unwrap())
+        }
+        match op {
+            Op::AccountList {} => json([&self.account]),
+            Op::FolderList {} => json(&self.folders),
+            Op::ApprovalList { .. } => json(&self.approvals),
+            Op::SenderList { .. } => json(&self.senders),
+            Op::DraftList { .. } => json(&self.drafts),
+            Op::RuleList {} | Op::AuditList { .. } => Some(json!([])),
+            Op::MessageSearch { limit, offset, .. }
+            | Op::ConversationList { limit, offset, .. } => {
+                let page = self.hits.iter().skip(*offset as usize);
+                json(page.take(*limit as usize).collect::<Vec<_>>())
+            }
+            Op::ThreadGet { id } => {
+                let mut thread: Vec<MessageView> = self
+                    .hits
+                    .iter()
+                    .filter(|hit| hit.message.thread_id == Some(*id))
+                    .map(message_view)
+                    .collect();
+                thread.reverse();
+                json(thread)
+            }
+            Op::MessagePrepare { id, .. } => {
+                let hit = self.hits.iter().find(|hit| hit.message.id == *id)?;
+                Some(json!({
+                    "to": [hit.message.from_addr],
+                    "cc": [],
+                    "subject": "Re: x",
+                    "quote": "> old",
+                    "in_reply_to": null,
+                    "references": null,
+                    "attachments": [],
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, keys: &str) {
+        for c in keys.chars() {
+            self.key(KeyCode::Char(c));
+        }
+    }
+
+    fn key(&mut self, key: impl Into<KeyEvent>) {
+        self.app.now += Duration::from_millis(50);
+        self.app.on_key(key.into());
+        self.answer();
+    }
+
+    fn control(&mut self, c: char) {
+        self.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn event(&mut self, topic: Topic, data: Value) {
+        self.app.on_event(&Event { topic, data });
+        self.wait();
+    }
+
+    fn screen(&mut self) -> String {
+        self.screen_of(80, 24)
+    }
+
+    fn screen_of(&mut self, columns: u16, rows: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal
+            .draw(|frame| view::draw(frame, &mut self.app))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[track_caller]
+    fn sees(&mut self, text: &str) {
+        let screen = self.screen();
+        assert!(screen.contains(text), "{text:?} is not in\n{screen}");
+    }
+
+    #[track_caller]
+    fn change(&mut self) -> Change {
+        match self.pop() {
+            Some(Op::Change(change)) => change,
+            other => panic!("expected a change, found {other:?}"),
+        }
+    }
+}
+
+pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64) -> SearchHit {
+    let time: DateTime<Utc> = "2026-01-31T12:00:00Z".parse().unwrap();
+    SearchHit {
+        message: MessageSummary {
+            id: MessageId::new(),
+            account_id: account,
+            folder_id: folder,
+            thread_id: Some(ThreadId::new()),
+            uid: 1000 - age,
+            message_id_header: None,
+            in_reply_to: None,
+            references_header: None,
+            from_addr: format!("{}@example.com", subject.to_lowercase()),
+            from_name: Some(format!("From {subject}")),
+            to_addrs: ["me@example.com"].into(),
+            cc_addrs: Vec::<String>::new().into(),
+            bcc_addrs: Vec::<String>::new().into(),
+            reply_to: None,
+            subject: Some(subject.into()),
+            snippet: Some(format!("snippet {subject}")),
+            raw_size: 100,
+            flags: vec!["\\Seen"].into(),
+            internal_date: time - chrono::Duration::minutes(age),
+            sent_at: None,
+            created_at: time,
+        },
+        folder_name: "INBOX".into(),
+        attachment_count: 0,
+        is_new_sender: false,
+    }
+}
+
+fn message_view(hit: &SearchHit) -> MessageView {
+    let subject = hit.message.subject.clone().unwrap_or_default();
+    MessageView {
+        message: Message {
+            head: hit.message.clone(),
+            text_body: Some(format!("body {subject}\n> quoted")),
+        },
+        is_cut: false,
+        attachments: Vec::new(),
+        is_new_sender: false,
+    }
+}
+
+fn approval(agent: &str, subject: &str) -> Approval {
+    let preview = Preview::Send {
+        from: "me@example.com".into(),
+        to: vec!["ann@example.com".into()],
+        cc: Vec::new(),
+        bcc: vec!["hidden@example.com".into()],
+        subject: subject.into(),
+        text: "Hello Ann".into(),
+        links: vec!["https://evil.example/".into()],
+        attachments: vec![("plan.pdf".into(), 12_000)],
+        warnings: vec!["a new address".into()],
+    };
+    let draft_id = DraftId::new();
+    Approval {
+        id: Uuid::new_v4(),
+        agent: agent.into(),
+        change: json!({"kind": "send", "draft_id": draft_id}),
+        preview: serde_json::to_value(preview).unwrap(),
+        draft_id: Some(draft_id),
+        state: ApprovalState::Pending,
+        result: None,
+        created_at: Utc::now(),
+        expires_at: Utc::now() + chrono::Duration::hours(1),
+        decided_at: None,
+    }
+}
+
+pub(super) fn draft(account: AccountId, to: &str) -> DraftView {
+    DraftView {
+        draft: Draft {
+            id: DraftId::new(),
+            account_id: account,
+            in_reply_to_msg: None,
+            to_addrs: [to].into(),
+            cc_addrs: Vec::<String>::new().into(),
+            bcc_addrs: Vec::<String>::new().into(),
+            subject: Some("Plan".into()),
+            text_body: Some("Hello".into()),
+            in_reply_to: None,
+            references_header: None,
+            message_id_header: None,
+            send_state: None,
+            created_by: "agent:codex".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+        attachments: Vec::new(),
+        warnings: vec!["you never wrote to this address".into()],
+    }
+}
+
+#[test]
+fn test_list_shows_mail_and_reader_opens_it() {
+    let mut lab = Lab::new(&["One", "Two"]);
+    lab.sees("From One");
+    lab.sees("Two  snippet Two");
+    lab.press("j");
+    lab.key(KeyCode::Enter);
+    lab.sees("body Two");
+    lab.sees("From Two <two@example.com>");
+    lab.press("q");
+    lab.sees("From One");
+    assert!(lab.calls.is_empty(), "{:?}", lab.calls);
+}
+
+#[test]
+fn test_opening_unread_mail_marks_it_as_read() {
+    let mut lab = Lab::new(&["One"]);
+    lab.hits[0].message.flags = Vec::<String>::new().into();
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.sees("●");
+    lab.key(KeyCode::Enter);
+    let id = lab.hits[0].message.id;
+    assert_eq!(
+        lab.change(),
+        Change::Mark {
+            ids: vec![id],
+            read: Some(true),
+            starred: None
+        }
+    );
+    lab.press("q");
+    assert!(!lab.screen().contains('●'));
+}
+
+#[test]
+fn test_search_result_opens_the_found_message_and_replies_to_it() {
+    let mut lab = Lab::new(&["One", "Two", "Three"]);
+    let thread = lab.hits[0].message.thread_id;
+    for hit in &mut lab.hits {
+        hit.message.thread_id = thread;
+    }
+    lab.press("/two");
+    lab.key(KeyCode::Enter);
+    lab.sees("Search: two");
+    lab.press("j");
+    lab.key(KeyCode::Enter);
+    lab.sees("body Two");
+    lab.press("r");
+    lab.sees("two@example.com");
+    lab.control('s');
+    let Some(Op::DraftCreate {
+        reply: Some(reply), ..
+    }) = lab.pop()
+    else {
+        panic!("expected a reply");
+    };
+    assert_eq!(reply.message_id, lab.hits[1].message.id);
+    assert_eq!(reply.kind, ReplyKind::Reply);
+}
+
+#[test]
+fn test_conversation_is_one_row_and_one_change() {
+    let mut lab = Lab::new(&["One", "Other", "Two"]);
+    lab.hits[2].message.thread_id = lab.hits[0].message.thread_id;
+    lab.event(Topic::MailUpdated, Value::Null);
+    assert!(!lab.screen().contains("From Two"));
+    lab.press("e");
+    let ids = vec![lab.hits[0].message.id, lab.hits[2].message.id];
+    assert_eq!(lab.change(), Change::Archive { ids });
+    let screen = lab.screen();
+    assert!(screen.contains("From Other") && !screen.contains("From One"));
+}
+
+#[test]
+fn test_undo_moves_mail_back_to_its_folder() {
+    let mut lab = Lab::new(&["One"]);
+    let message = lab.hits[0].message.clone();
+    lab.press("d");
+    lab.sees("There is no mail here.");
+    lab.press("z");
+    lab.sees("The last change is not done yet");
+    lab.reply(Ok(json!({"status": "done"})));
+    lab.sees("Moved to the trash: 1 message. Undo: z");
+    lab.press("z");
+    assert_eq!(
+        lab.change(),
+        Change::Move {
+            ids: vec![message.id],
+            folder: message.folder_id.to_string()
+        }
+    );
+    lab.press("z");
+    lab.sees("nothing to undo");
+}
+
+#[test]
+fn test_refused_change_tells_why_and_shows_the_mail_again() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("e");
+    let error = "there is no folder 'archive'";
+    lab.reply(Err(error));
+    lab.wait();
+    lab.sees(error);
+    lab.sees("From One");
+}
+
+#[test]
+fn test_trash_in_the_trash_deletes_only_after_a_question() {
+    let mut lab = Lab::new(&["One"]);
+    lab.hits[0].message.folder_id = lab.folders[2].folder.id;
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.press("d");
+    lab.sees("There is no undo.");
+    lab.press("n");
+    assert!(lab.calls.is_empty());
+    lab.press("dy");
+    let ids = vec![lab.hits[0].message.id];
+    assert_eq!(lab.change(), Change::Purge { ids });
+}
+
+#[test]
+fn test_list_loads_all_pages_and_keeps_the_cursor_on_its_row() {
+    let subjects: Vec<String> = (0..450).map(|index| format!("S{index}")).collect();
+    let subjects: Vec<&str> = subjects.iter().map(String::as_str).collect();
+    let mut lab = Lab::new(&subjects);
+    for _ in 0..9 {
+        lab.key(KeyCode::End);
+    }
+    lab.sees("From S449");
+    let new = hit(lab.account.id, lab.folders[0].folder.id, "New", -5);
+    lab.hits.insert(0, new);
+    lab.event(Topic::MailNew, json!({"thread_id": null}));
+    lab.sees("From S449");
+    lab.key(KeyCode::Home);
+    lab.sees("From New");
+}
+
+#[test]
+fn test_selected_rows_get_the_command_together() {
+    let mut lab = Lab::new(&["One", "Two", "Three"]);
+    lab.press("xx");
+    lab.sees("2 selected");
+    lab.press("s");
+    let ids = vec![lab.hits[0].message.id, lab.hits[1].message.id];
+    assert_eq!(
+        lab.change(),
+        Change::Mark {
+            ids,
+            read: None,
+            starred: Some(true)
+        }
+    );
+    lab.sees("★");
+}
+
+#[test]
+fn test_go_to_finds_a_folder_by_letters() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("garch");
+    lab.sees("Archive");
+    lab.key(KeyCode::Enter);
+    lab.sees(" Archive ");
+    lab.key(KeyCode::Esc);
+    lab.sees(" Inbox ");
+}
+
+#[test]
+fn test_approval_shows_everything_before_yes() {
+    let mut lab = Lab::new(&["One"]);
+    lab.approvals = vec![approval("codex", "First")];
+    lab.event(Topic::ApprovalRequested, Value::Null);
+    assert_eq!(lab.app.errands, [Errand::Bell]);
+    lab.sees("1 approval: A");
+    lab.press("A");
+    for text in [
+        "codex",
+        "ann@example.com",
+        "hidden@example.com",
+        "First",
+        "plan.pdf (12 KB)",
+        "https://evil.example/",
+        "a new address",
+        "Hello Ann",
+    ] {
+        lab.sees(text);
+    }
+    lab.app.now += Duration::from_secs(1);
+    lab.press("y");
+    let id = lab.approvals[0].id;
+    let Some(Op::ApprovalDecide {
+        id: decided,
+        approve: true,
+    }) = lab.pop()
+    else {
+        panic!("expected a decision");
+    };
+    assert_eq!(decided, id);
+}
+
+#[test]
+fn test_second_press_does_not_approve_the_next_request() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First"), approval("codex", "Second")];
+    lab.press("A");
+    lab.app.now += Duration::from_secs(1);
+    lab.press("yy");
+    assert_eq!(lab.calls.len(), 1);
+    lab.sees("This is another request");
+    lab.app.now += Duration::from_secs(1);
+    lab.press("y");
+    assert_eq!(lab.calls.len(), 2);
+}
+
+#[test]
+fn test_new_request_does_not_move_the_cursor_to_another_request() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First"), approval("codex", "Second")];
+    lab.press("Aj");
+    lab.sees("Subject  Second");
+    lab.approvals.insert(0, approval("codex", "Third"));
+    lab.event(Topic::ApprovalRequested, Value::Null);
+    lab.sees("Subject  Second");
+}
+
+#[test]
+fn test_cursor_leaves_a_decided_request_when_a_new_one_waits() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First")];
+    lab.press("A");
+    lab.approvals[0].state = ApprovalState::Done;
+    lab.approvals.push(approval("codex", "Second"));
+    lab.event(Topic::ApprovalRequested, Value::Null);
+    lab.sees("Subject  Second");
+}
+
+#[test]
+fn test_rule_from_an_approval_can_be_changed_before_it_is_stored() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First")];
+    lab.press("Aa");
+    lab.sees("allow send to ann@example.com,hidden@example.com by codex");
+    lab.key(KeyCode::Enter);
+    let Some(Op::RuleCreate { rule }) = lab.pop() else {
+        panic!("expected a rule");
+    };
+    let recipients = "ann@example.com,hidden@example.com";
+    assert_eq!(rule.recipients.as_deref(), Some(recipients));
+    assert_eq!(rule.agent.as_deref(), Some("codex"));
+}
+
+#[test]
+fn test_go_to_puts_names_that_start_with_the_text_first() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("gd");
+    lab.sees("Drafts on the server");
+    lab.sees("New senders");
+    lab.key(KeyCode::Enter);
+    lab.sees("There are no drafts.");
+}
+
+#[test]
+fn test_new_senders_are_accepted_at_once_and_blocked_after_a_question() {
+    let mut lab = Lab::new(&[]);
+    lab.senders = ["a@example.com", "b@example.com"]
+        .map(|address| Sender {
+            address: address.into(),
+            subject: Some(format!("Hello from {address}")),
+            state: SenderState::New,
+            since: Utc::now(),
+        })
+        .into();
+    lab.event(Topic::MailNew, Value::Null);
+    lab.sees("2 new senders");
+    lab.press("gsenders");
+    lab.key(KeyCode::Enter);
+    lab.sees("Hello from a@example.com");
+    lab.press("y");
+    lab.press("n");
+    lab.sees("Block b@example.com?");
+    lab.press("y");
+    let decisions: Vec<(String, SenderState)> = std::mem::take(&mut lab.calls)
+        .into_iter()
+        .map(|call| match call.op {
+            Op::SenderDecide { address, state } => (address, state),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            ("a@example.com".into(), SenderState::Accepted),
+            ("b@example.com".into(), SenderState::Blocked)
+        ]
+    );
+}
+
+#[test]
+fn test_message_is_sent_only_after_the_question() {
+    let mut lab = Lab::new(&[]);
+    lab.press("cann@example.com");
+    lab.key(KeyCode::Enter);
+    lab.sees("To       ann@example.com");
+    lab.control('x');
+    let view = lab.reply_draft("ann@example.com");
+    for text in [
+        "Send to ann@example.com?",
+        "! you never wrote to this address",
+        "Subject: Plan",
+        "y yes, n no",
+    ] {
+        lab.sees(text);
+    }
+    assert!(lab.calls.is_empty());
+    lab.wait();
+    lab.press("y");
+    assert_eq!(
+        lab.change(),
+        Change::Send {
+            draft_id: view.draft.id,
+            resend: false,
+            seen: Some(view.draft.updated_at),
+        }
+    );
+}
+
+#[test]
+fn test_question_that_appears_while_the_person_types_is_not_answered() {
+    let mut lab = Lab::new(&[]);
+    lab.press("cann@example.com");
+    lab.control('x');
+    lab.reply_draft("ann@example.com");
+    lab.press("y");
+    assert!(lab.calls.is_empty(), "nobody read the question yet");
+    lab.sees("Send to ann@example.com?");
+    lab.wait();
+    lab.control('y');
+    lab.sees("Only y means yes");
+    lab.press("y");
+    assert!(lab.calls.is_empty());
+    lab.sees("ann@example.comy");
+
+    lab.control('x');
+    lab.control('p');
+    lab.reply_draft("ann@example.com");
+    lab.sees("Type a part of the name");
+    lab.sees("Saved in Drafts");
+}
+
+#[test]
+fn test_question_shows_the_warnings_and_the_keys_for_many_recipients() {
+    let mut lab = Lab::new(&[]);
+    lab.press("c");
+    lab.control('x');
+    let mut view = draft(lab.account.id, "");
+    let addresses: Vec<String> = (0..90).map(|n| format!("person{n}@example.com")).collect();
+    view.warnings = vec![
+        format!("first message to {}", addresses.join(", ")),
+        "the text mentions an attachment, but there is none".into(),
+    ];
+    view.draft.to_addrs = addresses.into();
+    lab.reply(Ok(serde_json::to_value(&view).unwrap()));
+    for text in [
+        "! first message to person0@example.com",
+        "mentions an attachment",
+        "Send to 90 addresses: person0@example.com",
+        "person4@example.com and 85",
+        "y yes, n no",
+    ] {
+        lab.sees(text);
+    }
+}
+
+#[test]
+fn test_recipient_that_is_not_an_address_is_stored_but_not_sent() {
+    let mut lab = Lab::new(&[]);
+    lab.press("cann");
+    lab.control('x');
+    lab.sees("To has text that is not an address");
+    assert!(lab.calls.is_empty());
+    lab.key(KeyCode::Esc);
+    lab.reply_draft("ann");
+    lab.sees("Saved in Drafts");
+    lab.sees("There is no mail here.");
+}
+
+#[test]
+fn test_text_that_comes_during_a_save_is_stored_before_closing() {
+    let mut lab = Lab::new(&[]);
+    lab.press("c");
+    lab.control('s');
+    lab.app.on_paste("late@example.com");
+    lab.key(KeyCode::Esc);
+    lab.sees("Saving ...");
+    lab.control('d');
+    lab.sees("being saved");
+    let view = lab.reply_draft("");
+    let Some(Op::DraftUpdate { id, content }) = lab.calls.last().map(|call| &call.op) else {
+        panic!("expected a second save");
+    };
+    assert_eq!(*id, view.draft.id);
+    assert_eq!(content.to.as_deref().unwrap(), ["late@example.com"]);
+    lab.sees("late@example.com");
+    lab.reply_draft("late@example.com");
+    lab.sees("There is no mail here.");
+}
+
+#[test]
+fn test_draft_with_an_unknown_result_is_sent_again_after_a_question() {
+    let mut lab = Lab::new(&[]);
+    let mut view = draft(lab.account.id, "ann@example.com");
+    view.draft.send_state = Some(SendState::Unknown);
+    lab.drafts = vec![view.clone()];
+    lab.press("gdrafts");
+    lab.key(KeyCode::Enter);
+    lab.sees("[unknown]");
+    lab.key(KeyCode::Enter);
+    lab.reply(Ok(serde_json::to_value(&view).unwrap()));
+    lab.press("x");
+    lab.sees("does not change");
+    lab.control('x');
+    lab.sees("! the result of the last sending is not known");
+    lab.wait();
+    lab.press("y");
+    let change = lab.change();
+    assert!(matches!(change, Change::Send { resend: true, .. }));
+
+    view.draft.send_state = Some(SendState::Sent);
+    lab.key(KeyCode::Enter);
+    lab.reply(Ok(serde_json::to_value(&view).unwrap()));
+    lab.control('x');
+    lab.sees("This message was sent");
+    lab.key(KeyCode::Esc);
+    assert!(lab.calls.is_empty());
+}
+
+#[test]
+fn test_failed_send_names_the_drafts_and_quitting_before_it_asks() {
+    let mut lab = Lab::new(&[]);
+    lab.press("cann@example.com");
+    lab.control('x');
+    lab.reply_draft("ann@example.com");
+    lab.wait();
+    lab.press("yq");
+    lab.sees("A message is being sent. Quit?");
+    lab.press("n");
+    assert!(!lab.app.has_quit);
+    lab.reply(Err("the server refused the recipient"));
+    lab.sees("the server refused the recipient. The message is in Drafts");
+    lab.press("q");
+    assert!(lab.app.has_quit);
+}
+
+#[test]
+fn test_failed_save_keeps_the_text() {
+    let mut lab = Lab::new(&[]);
+    lab.press("c");
+    lab.key(KeyCode::BackTab);
+    lab.press("precious");
+    lab.key(KeyCode::Esc);
+    lab.reply(Err("the daemon stopped"));
+    lab.sees("precious");
+    lab.sees("the daemon stopped");
+    lab.app.is_connected = false;
+    lab.sees("connecting to the daemon");
+    lab.press("!");
+    lab.sees("precious!");
+}
+
+#[test]
+fn test_empty_message_closes_without_a_draft() {
+    let mut lab = Lab::new(&[]);
+    lab.press("c");
+    lab.key(KeyCode::Esc);
+    assert!(lab.calls.is_empty());
+    lab.sees("There is no mail here.");
+}
+
+#[test]
+fn test_screen_has_no_control_characters_and_fits_every_size() {
+    let mut lab = Lab::new(&["One"]);
+    lab.approvals = vec![approval("codex", "First")];
+    for keys in [
+        "", "\n", "r", "\x1b", "q", "A", "?", "\x1b", ":", "\x1b", "g",
+    ] {
+        for key in keys.chars() {
+            match key {
+                '\n' => lab.key(KeyCode::Enter),
+                '\x1b' => lab.key(KeyCode::Esc),
+                key => lab.key(KeyCode::Char(key)),
+            }
+        }
+        for (columns, rows) in [(1, 1), (20, 5), (40, 10), (80, 24), (200, 60)] {
+            let screen = lab.screen_of(columns, rows);
+            assert!(!screen.chars().any(|c| c.is_control() && c != '\n'));
+        }
+    }
+}
+
+#[test]
+fn test_broken_account_is_visible_and_mail_stays() {
+    let mut lab = Lab::new(&["One"]);
+    lab.account.sync_status = SyncStatus::Error;
+    lab.account.sync_error = Some("wrong password".into());
+    lab.event(Topic::SyncState, Value::Null);
+    lab.sees("me@example.com: wrong password");
+    lab.sees("From One");
+}
+
+/// Three messages of one conversation; a search finds each of them.
+fn one_thread() -> Lab {
+    let mut lab = Lab::new(&["One", "Two", "Three"]);
+    let thread = lab.hits[0].message.thread_id;
+    for hit in &mut lab.hits {
+        hit.message.thread_id = thread;
+    }
+    lab
+}
+
+#[test]
+fn test_command_in_a_found_conversation_changes_the_marked_message() {
+    let mut lab = one_thread();
+    lab.press("/x");
+    lab.key(KeyCode::Enter);
+    lab.press("jx");
+    lab.sees("1 selected");
+    lab.press("kx");
+    lab.key(KeyCode::Enter);
+    lab.press("Kd");
+    let ids = vec![lab.hits[2].message.id];
+    assert_eq!(lab.change(), Change::Trash { ids });
+}
+
+#[test]
+fn test_move_to_moves_the_mail_that_was_current_when_the_picker_opened() {
+    let mut lab = Lab::new(&["One", "Two"]);
+    let one = lab.hits[0].message.id;
+    lab.press("m");
+    lab.hits.remove(0);
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.press("archive");
+    lab.key(KeyCode::Enter);
+    let change = lab.change();
+    assert!(matches!(change, Change::Move { ids, .. } if ids == [one]));
+}
+
+#[test]
+fn test_next_conversation_is_shown_when_the_open_one_left_the_list() {
+    let mut lab = Lab::new(&["One", "Two", "Three"]);
+    lab.press("/is:unread");
+    lab.key(KeyCode::Enter);
+    lab.key(KeyCode::Enter);
+    lab.sees("body One");
+    lab.hits.remove(0);
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.press("n");
+    lab.sees("body Two");
+    lab.press("n");
+    lab.sees("body Three");
+    lab.press("n");
+    lab.sees("There is no other conversation");
+    lab.press("p");
+    lab.sees("body Two");
+}
+
+#[test]
+fn test_late_answer_does_not_replace_what_the_person_does_now() {
+    let mut lab = Lab::new(&["One"]);
+    lab.app.on_key(KeyEvent::from(KeyCode::Char('f')));
+    let late = lab.app.calls.pop().unwrap();
+    lab.press("cann@example.com");
+    let answer = lab.read(&late.op).unwrap();
+    lab.app.on_answer(late.then, Ok(answer));
+    lab.sees("To       ann@example.com");
+    lab.key(KeyCode::Esc);
+    lab.reply_draft("ann@example.com");
+
+    lab.app.on_key(KeyEvent::from(KeyCode::Enter));
+    let late = lab.app.calls.pop().unwrap();
+    lab.press("A");
+    let answer = lab.read(&late.op).unwrap();
+    lab.app.on_answer(late.then, Ok(answer));
+    lab.press("q");
+    lab.sees("From One");
+}
+
+#[test]
+fn test_q_leaves_a_search_and_quits_only_in_the_inbox() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("/x");
+    lab.key(KeyCode::Enter);
+    lab.press("xq");
+    lab.sees("Search: x");
+    lab.press("q");
+    lab.sees(" Inbox ");
+    assert!(!lab.app.has_quit);
+    lab.press("q");
+    assert!(lab.app.has_quit);
+}
+
+#[test]
+fn test_request_behind_something_else_is_not_approved() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First"), approval("codex", "Second")];
+    lab.press("Ac");
+    lab.approvals.remove(0);
+    lab.event(Topic::ApprovalDecided, Value::Null);
+    lab.wait();
+    lab.key(KeyCode::Esc);
+    lab.press("y");
+    assert!(lab.calls.is_empty());
+    lab.sees("This is another request");
+
+    lab.screen_of(10, 3);
+    lab.app.now += Duration::from_secs(1);
+    lab.app.on_key(KeyEvent::from(KeyCode::Char('y')));
+    assert!(lab.app.calls.is_empty());
+}
+
+#[test]
+fn test_long_request_is_approved_only_after_its_last_line() {
+    let mut lab = Lab::new(&[]);
+    let mut long = approval("codex", "First");
+    long.preview["text"] = json!("line\n".repeat(60) + "the end");
+    lab.approvals = vec![long];
+    lab.press("A");
+    lab.wait();
+    lab.press("y");
+    lab.sees("Read the request to its end first");
+    assert!(lab.calls.is_empty());
+    for _ in 0..9 {
+        lab.press(" ");
+    }
+    lab.sees("the end");
+    lab.press("y");
+    assert_eq!(lab.calls.len(), 1);
+}
+
+#[test]
+fn test_ended_request_does_not_stay_in_the_list_of_waiting_ones() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First")];
+    lab.event(Topic::ApprovalRequested, Value::Null);
+    lab.sees("1 approval: A");
+    lab.approvals[0].state = ApprovalState::Cancelled;
+    lab.event(Topic::DraftUpdated, Value::Null);
+    assert!(!lab.screen().contains("1 approval"));
+
+    let mut short = approval("codex", "Second");
+    short.expires_at = Utc::now();
+    lab.approvals = vec![short];
+    lab.event(Topic::ApprovalRequested, Value::Null);
+    lab.approvals[0].state = ApprovalState::Expired;
+    lab.wait();
+    assert!(!lab.screen().contains("1 approval"));
+}
+
+#[test]
+fn test_failed_decision_shows_the_true_state() {
+    let mut lab = Lab::new(&[]);
+    lab.approvals = vec![approval("codex", "First")];
+    lab.press("An");
+    lab.sees("denied");
+    lab.approvals[0].state = ApprovalState::Cancelled;
+    lab.reply(Err("the request does not wait any more"));
+    lab.wait();
+    lab.sees("cancelled");
+}
+
+#[test]
+fn test_rule_allows_what_the_request_needs() {
+    let mut lab = Lab::new(&[]);
+    let mut spam = approval("codex", "");
+    spam.preview = serde_json::to_value(Preview::Messages {
+        what: "move to Spam".into(),
+        action: Action::Delete,
+        messages: vec![("ann@example.com".into(), "Plan".into())],
+    })
+    .unwrap();
+    let mut send = approval("codex", "");
+    send.preview["cc"] = json!(["bob@example.com"]);
+    lab.approvals = vec![spam, send];
+    lab.press("Aa");
+    lab.sees("allow delete by codex");
+    lab.key(KeyCode::Enter);
+    lab.reply(Ok(Value::Null));
+    lab.sees("It is for later requests");
+    lab.press("ja");
+    lab.sees("allow send to ann@example.com,bob@example.com,hidden@example.com by");
+    lab.sees("│ codex ");
+}
+
+#[test]
+fn test_message_about_a_request_names_the_key_only_where_it_works() {
+    let mut lab = Lab::new(&[]);
+    for (keys, text) in [("", "approval. Look: A"), ("c", "for your approval ")] {
+        lab.press(keys);
+        lab.event(Topic::ApprovalRequested, Value::Null);
+        lab.sees(text);
+    }
+}
+
+#[test]
+fn test_long_sender_name_does_not_hide_the_address() {
+    let mut lab = Lab::new(&["One"]);
+    let name = "Ann Lee <ann@mybank.example> via the secure mail service of My Bank";
+    lab.hits[0].message.from_name = Some(name.into());
+    lab.key(KeyCode::Enter);
+    lab.sees("<one@example.com>");
+}
+
+#[test]
+fn test_marked_message_has_its_mark_on_each_line() {
+    let mut lab = one_thread();
+    lab.key(KeyCode::Enter);
+    lab.sees("▌body One");
+    lab.press("K");
+    let screen = lab.screen();
+    assert!(screen.contains("▌body Two") && screen.contains(" body One"));
+    let mut alone = Lab::new(&["One"]);
+    alone.key(KeyCode::Enter);
+    assert!(!alone.screen().contains('▌'));
+}
+
+#[test]
+fn test_picker_stays_open_without_a_match_and_ctrl_c_closes_it() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("gzzz");
+    lab.key(KeyCode::Enter);
+    lab.sees("Nothing has this name");
+    lab.control('u');
+    lab.key(KeyCode::Down);
+    lab.app.on_paste("arch");
+    lab.key(KeyCode::Enter);
+    lab.sees(" Archive ");
+    lab.press("g");
+    lab.control('c');
+    assert!(!lab.screen().contains("Type a part of the name"));
+    assert!(!lab.app.has_quit);
+}
+
+#[test]
+fn test_list_that_did_not_load_is_not_shown_as_empty() {
+    let mut lab = Lab::new(&["One"]);
+    lab.press("/x");
+    lab.app.on_key(KeyEvent::from(KeyCode::Enter));
+    let call = lab.app.calls.pop().unwrap();
+    lab.sees("Loading ...");
+    lab.app.on_answer(call.then, Err("the disk is full".into()));
+    lab.sees("The list did not load");
+    lab.sees("the disk is full");
+}
+
+#[test]
+fn test_message_is_written_from_the_account_of_the_open_mail() {
+    let mut lab = Lab::new(&["One"]);
+    let other = account("other@example.com");
+    lab.app.accounts.push(other.clone());
+    lab.hits[0].message.account_id = other.id;
+    lab.key(KeyCode::Enter);
+    lab.press("c");
+    lab.sees("From     other@example.com");
+}
+
+#[test]
+fn test_file_is_saved_elsewhere_after_a_failure_and_its_end_is_visible() {
+    let mut lab = Lab::new(&["One"]);
+    lab.key(KeyCode::Enter);
+    let file = Attachment {
+        id: AttachmentId::new(),
+        message_id: lab.hits[0].message.id,
+        filename: "plan.txt".into(),
+        content_type: "text/plain".into(),
+        content_id: None,
+        size_bytes: 5,
+        disposition: AttachmentDisposition::Attachment,
+        storage_path: "/x/plan.txt".into(),
+        created_at: Utc::now(),
+    };
+    lab.app.reader.as_mut().unwrap().messages[0].attachments = vec![file.clone()];
+    lab.press("o");
+    let view = AttachmentView {
+        attachment: file,
+        text: Some("line\n".repeat(60)),
+        is_cut: true,
+    };
+    lab.reply(Ok(serde_json::to_value(view).unwrap()));
+    lab.press("G");
+    lab.sees("This is the first part of the file.");
+    lab.press("s");
+    lab.key(KeyCode::Enter);
+    assert!(!lab.screen().contains("Path of the new file"));
+    lab.reply(Err("the file exists"));
+    lab.sees("the file exists");
+    lab.sees("plan.txt");
+    lab.sees("Path of the new file");
+}
+
+#[test]
+fn test_open_activity_page_shows_new_changes() {
+    let mut lab = Lab::new(&[]);
+    lab.press("gactivity");
+    lab.key(KeyCode::Enter);
+    lab.app.on_event(&Event {
+        topic: Topic::MailUpdated,
+        data: Value::Null,
+    });
+    lab.app.now += Duration::from_secs(1);
+    lab.app.on_tick();
+    let calls = &lab.app.calls;
+    let is_activity = |call: &Call| matches!(call.op, Op::AuditList { .. });
+    assert!(calls.iter().any(is_activity));
+}
+
+#[test]
+fn test_tick_draws_only_when_a_message_ends() {
+    let mut lab = Lab::new(&[]);
+    assert!(!lab.app.on_tick());
+    lab.app.say("Hello");
+    lab.app.now += Duration::from_secs(7);
+    assert!(lab.app.on_tick());
+    assert!(!lab.app.on_tick());
+}
+
+#[tokio::test]
+async fn test_open_message_that_can_not_be_saved_is_not_dropped_in_silence() {
+    let mut program = super::Program::new(ThemeName::Dark, None);
+    assert!(program.save_open_message().await.is_ok());
+    program.app.accounts = vec![account("me@example.com")];
+    for key in ['c', 'a'] {
+        program.app.on_key(KeyEvent::from(KeyCode::Char(key)));
+    }
+    let result = program.save_open_message().await;
+    assert!(matches!(result, Err(super::TuiError::Unsaved)));
+}

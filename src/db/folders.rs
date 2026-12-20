@@ -2,18 +2,17 @@
 //!
 //! One row per IMAP mailbox node belonging to an account. Tracks the
 //! server's hierarchy delimiter, the inferred [`FolderRole`], and the
-//! UID-state triple (`uid_validity`, `uid_next`, `last_seen_uid`) the
-//! sync layer uses to drive incremental fetches.
+//! server state (`uid_validity`, `uid_next`, `highest_modseq`) that the
+//! sync layer compares to find out whether anything changed.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::db::DbError;
 use crate::models::{AccountId, Folder, FolderId, FolderRole};
 
-/// Input record for [`create`] / [`upsert`]: every column needed to
-/// insert a new row into the `folders` table.
-#[derive(Debug, Clone, Deserialize)]
+/// A folder to store.
+#[derive(Debug, Clone)]
 pub struct NewFolder {
     /// Account this folder belongs to.
     pub account_id: AccountId,
@@ -30,27 +29,24 @@ pub struct NewFolder {
 macro_rules! cols {
     () => {
         "\
-    id, account_id, name, delimiter, role, uid_validity, uid_next, last_seen_uid, \
+    id, account_id, name, delimiter, role, uid_validity, uid_next, highest_modseq, \
     selectable, created_at"
     };
 }
 
-/// Insert a folder row and return the persisted record.
+/// Insert a folder, or update the one with this name.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the insert fails — typically a FK
-/// violation when `account_id` is unknown or a `UNIQUE` violation on
-/// `(account_id, name)`, but also any other SQLite error.
-pub async fn create(pool: &SqlitePool, new: &NewFolder) -> Result<Folder, DbError> {
-    let id = FolderId::new();
-    let q = concat!(
-        "INSERT INTO folders (id, account_id, name, delimiter, role, selectable) \
-         VALUES (?,?,?,?,?,?) RETURNING ",
-        cols!()
-    );
-    Ok(sqlx::query_as(q)
-        .bind(id)
+/// Returns [`DbError::Sqlx`] if the insert fails, for example for an
+/// unknown account.
+pub async fn upsert(pool: &SqlitePool, new: &NewFolder) -> Result<FolderId, DbError> {
+    let q = "INSERT INTO folders (id, account_id, name, delimiter, role, selectable) \
+             VALUES (?,?,?,?,?,?) \
+             ON CONFLICT (account_id, name) DO UPDATE SET delimiter = excluded.delimiter, \
+             role = excluded.role, selectable = excluded.selectable RETURNING id";
+    Ok(sqlx::query_scalar(q)
+        .bind(FolderId::new())
         .bind(new.account_id)
         .bind(&new.name)
         .bind(&new.delimiter)
@@ -60,34 +56,29 @@ pub async fn create(pool: &SqlitePool, new: &NewFolder) -> Result<Folder, DbErro
         .await?)
 }
 
-/// Insert if missing, otherwise update name/delimiter/role/selectable.
-/// Used by IMAP LIST sync.
+/// Number of messages in a folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct FolderCounts {
+    /// All messages.
+    pub total: i64,
+    /// Messages without the `\\Seen` flag.
+    pub unread: i64,
+}
+
+/// Count the messages of a folder.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if any of the look-up, insert, update, or
-/// post-update reload fails.
-///
-/// # Panics
-///
-/// Panics with a `BUG:` message if the row that was just upserted
-/// cannot be re-read from the same connection — that would imply a
-/// concurrent delete inside the same transaction window, which is not
-/// possible with this code path.
-pub async fn upsert(pool: &SqlitePool, new: &NewFolder) -> Result<Folder, DbError> {
-    if let Some(existing) = get_by_name(pool, new.account_id, &new.name).await? {
-        sqlx::query("UPDATE folders SET delimiter = ?, role = ?, selectable = ? WHERE id = ?")
-            .bind(&new.delimiter)
-            .bind(new.role)
-            .bind(new.selectable)
-            .bind(existing.id)
-            .execute(pool)
-            .await?;
-        return Ok(get(pool, existing.id)
-            .await?
-            .expect("BUG: folder upserted moments ago must exist"));
-    }
-    create(pool, new).await
+/// Returns [`DbError::Sqlx`] if the query fails.
+pub async fn counts(pool: &SqlitePool, id: FolderId) -> Result<FolderCounts, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT (SELECT count(*) FROM messages WHERE folder_id = ?1) AS total, \
+         (SELECT count(*) FROM messages \
+          WHERE folder_id = ?1 AND instr(flags, '\\\\Seen\"') = 0) AS unread",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// List folders for an account, alphabetically by name.
@@ -118,191 +109,165 @@ pub async fn get(pool: &SqlitePool, id: FolderId) -> Result<Option<Folder>, DbEr
     Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
-/// Look up a folder by `(account_id, name)`; `Ok(None)` if missing.
+/// Remember which numbering the stored UIDs belong to. The folder counts as
+/// not completely downloaded until [`finish_sync`].
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
-/// row is reported as `Ok(None)`, not an error.
-pub async fn get_by_name(
-    pool: &SqlitePool,
-    account_id: AccountId,
-    name: &str,
-) -> Result<Option<Folder>, DbError> {
-    let q = concat!(
-        "SELECT ",
-        cols!(),
-        " FROM folders WHERE account_id = ? AND name = ?"
-    );
-    Ok(sqlx::query_as(q)
-        .bind(account_id)
-        .bind(name)
-        .fetch_optional(pool)
-        .await?)
-}
-
-/// Update the IMAP UID state for a folder. Each `Option` argument writes
-/// only when `Some`; `None` preserves the existing value.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id is a
-/// silent no-op (rows_affected = 0), not an error.
-pub async fn update_uid_state(
-    pool: &SqlitePool,
-    id: FolderId,
-    uid_validity: Option<i64>,
-    uid_next: Option<i64>,
-    last_seen_uid: Option<i64>,
-) -> Result<(), DbError> {
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn begin_sync(pool: &SqlitePool, id: FolderId, uid_validity: u32) -> Result<(), DbError> {
     sqlx::query(
-        "UPDATE folders SET uid_validity = COALESCE(?, uid_validity), \
-         uid_next = COALESCE(?, uid_next), \
-         last_seen_uid = COALESCE(?, last_seen_uid) WHERE id = ?",
+        "UPDATE folders SET uid_validity = ?, uid_next = NULL, highest_modseq = NULL \
+         WHERE id = ?",
     )
     .bind(uid_validity)
-    .bind(uid_next)
-    .bind(last_seen_uid)
     .bind(id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
+/// Store the server state that the local copy is now equal to.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn finish_sync(
+    pool: &SqlitePool,
+    id: FolderId,
+    uid_next: i64,
+    highest_modseq: Option<i64>,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE folders SET uid_next = ?, highest_modseq = ? WHERE id = ?")
+        .bind(uid_next)
+        .bind(highest_modseq)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Delete a folder and its messages.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the delete fails.
+pub async fn delete(pool: &SqlitePool, id: FolderId) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM folders WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A folder for tests of other modules.
+#[cfg(test)]
+pub(crate) async fn test_folder(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    name: &str,
+    role: FolderRole,
+) -> FolderId {
+    let new = NewFolder {
+        account_id,
+        name: name.into(),
+        delimiter: "/".into(),
+        role,
+        selectable: true,
+    };
+    upsert(pool, &new).await.unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+    use crate::db::{test_account, test_pool};
 
-    async fn account(pool: &SqlitePool) -> AccountId {
-        let acc = crate::db::accounts::create(
-            pool,
-            &crate::db::accounts::NewAccount {
-                email: format!("u-{}@x.com", Uuid::new_v4()),
-                display_name: None,
-                auth_kind: crate::models::AuthKind::Password,
-                imap_host: "i".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
+    #[tokio::test]
+    async fn test_upsert_updates_the_folder_with_the_same_name() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let first = test_folder(&pool, account, "INBOX", FolderRole::Inbox).await;
+        let changed = NewFolder {
+            account_id: account,
+            name: "INBOX".into(),
+            delimiter: ".".into(),
+            role: FolderRole::Custom,
+            selectable: false,
+        };
+        assert_eq!(upsert(&pool, &changed).await.unwrap(), first);
+        let second = get(&pool, first).await.unwrap().unwrap();
+        assert_eq!(second.delimiter, ".");
+        assert_eq!(second.role, FolderRole::Custom);
+        assert!(!second.selectable);
+    }
+
+    #[tokio::test]
+    async fn test_list_by_account_lists_only_that_account() {
+        let pool = test_pool().await;
+        let (a, b) = (test_account(&pool).await, test_account(&pool).await);
+        for (account, name) in [(a, "Sent"), (a, "INBOX"), (b, "INBOX")] {
+            test_folder(&pool, account, name, FolderRole::Custom).await;
+        }
+        let names = |folders: Vec<Folder>| folders.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let listed = list_by_account(&pool, a).await.unwrap();
+        assert_eq!(names(listed), ["INBOX", "Sent"]);
+
+        crate::db::accounts::delete(&pool, a).await.unwrap();
+        assert!(list_by_account(&pool, a).await.unwrap().is_empty());
+        assert_eq!(list_by_account(&pool, b).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_counts_unread_messages_with_the_index() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let folder = test_folder(&pool, account, "INBOX", FolderRole::Inbox).await;
+        assert_eq!(
+            counts(&pool, folder).await.unwrap(),
+            FolderCounts::default()
+        );
+        for (uid, flags) in [
+            (1, vec![]),
+            (2, vec!["\\Seen"]),
+            (3, vec!["\\Flagged", "x"]),
+        ] {
+            let mut message = crate::db::messages::test_message(account, folder, uid);
+            message.flags = crate::models::MessageFlags::from(flags);
+            crate::db::messages::create(&pool, &message).await.unwrap();
+        }
+        let found = counts(&pool, folder).await.unwrap();
+        assert_eq!((found.total, found.unread), (3, 2));
+
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT count(*) FROM messages \
+             WHERE folder_id = x'00' AND instr(flags, '\\\\Seen\"') = 0",
         )
+        .fetch_all(&pool)
         .await
         .unwrap();
-        acc.id
-    }
-
-    fn folder(account_id: AccountId, name: &str, role: FolderRole) -> NewFolder {
-        NewFolder {
-            account_id,
-            name: name.into(),
-            delimiter: "/".into(),
-            role,
-            selectable: true,
-        }
+        assert!(plan[0].3.contains("idx_messages_unread"), "{plan:?}");
     }
 
     #[tokio::test]
-    async fn test_create_and_get() {
-        let pool = crate::db::test_pool().await;
-        let acc = account(&pool).await;
-        let f = create(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        assert_eq!(f.role, FolderRole::Inbox);
-        assert!(f.selectable);
-        let got = get(&pool, f.id).await.unwrap().unwrap();
-        assert_eq!(got, f);
-    }
+    async fn test_begin_sync_then_finish_sync_stores_the_server_state() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let folder = test_folder(&pool, account, "INBOX", FolderRole::Inbox).await;
 
-    #[tokio::test]
-    async fn test_upsert_inserts_then_updates() {
-        let pool = crate::db::test_pool().await;
-        let acc = account(&pool).await;
-        let f1 = upsert(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
+        begin_sync(&pool, folder, 42).await.unwrap();
+        finish_sync(&pool, folder, 100, Some(7)).await.unwrap();
+        let got = get(&pool, folder).await.unwrap().unwrap();
+        assert_eq!(
+            (got.uid_validity, got.uid_next, got.highest_modseq),
+            (Some(42), Some(100), Some(7))
+        );
 
-        let mut nf = folder(acc, "INBOX", FolderRole::Custom);
-        nf.delimiter = ".".into();
-        nf.selectable = false;
-        let f2 = upsert(&pool, &nf).await.unwrap();
-
-        assert_eq!(f1.id, f2.id);
-        assert_eq!(f2.role, FolderRole::Custom);
-        assert_eq!(f2.delimiter, ".");
-        assert!(!f2.selectable);
-    }
-
-    #[tokio::test]
-    async fn test_unique_per_account() {
-        let pool = crate::db::test_pool().await;
-        let acc = account(&pool).await;
-        create(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        let err = create(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("unique"));
-    }
-
-    #[tokio::test]
-    async fn test_list_by_account_filters() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let b = account(&pool).await;
-        create(&pool, &folder(a, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        create(&pool, &folder(a, "Sent", FolderRole::Sent))
-            .await
-            .unwrap();
-        create(&pool, &folder(b, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        let listed = list_by_account(&pool, a).await.unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|f| f.account_id == a));
-    }
-
-    #[tokio::test]
-    async fn test_update_uid_state_only_writes_provided() {
-        let pool = crate::db::test_pool().await;
-        let acc = account(&pool).await;
-        let f = create(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        update_uid_state(&pool, f.id, Some(42), Some(100), Some(99))
-            .await
-            .unwrap();
-        let got = get(&pool, f.id).await.unwrap().unwrap();
-        assert_eq!(got.uid_validity, Some(42));
-        assert_eq!(got.uid_next, Some(100));
-        assert_eq!(got.last_seen_uid, Some(99));
-
-        // Only update last_seen_uid; others preserved.
-        update_uid_state(&pool, f.id, None, None, Some(120))
-            .await
-            .unwrap();
-        let got = get(&pool, f.id).await.unwrap().unwrap();
-        assert_eq!(got.uid_validity, Some(42));
-        assert_eq!(got.uid_next, Some(100));
-        assert_eq!(got.last_seen_uid, Some(120));
-    }
-
-    #[tokio::test]
-    async fn test_delete_cascade_via_account() {
-        let pool = crate::db::test_pool().await;
-        let acc = account(&pool).await;
-        create(&pool, &folder(acc, "INBOX", FolderRole::Inbox))
-            .await
-            .unwrap();
-        crate::db::accounts::delete(&pool, acc).await.unwrap();
-        let listed = list_by_account(&pool, acc).await.unwrap();
-        assert!(listed.is_empty());
+        begin_sync(&pool, folder, 43).await.unwrap();
+        let got = get(&pool, folder).await.unwrap().unwrap();
+        assert_eq!(
+            (got.uid_validity, got.uid_next, got.highest_modseq),
+            (Some(43), None, None)
+        );
     }
 }

@@ -6,45 +6,35 @@
 //!   [ 12 byte AES-GCM nonce ]
 //!   [ ciphertext || 16-byte AEAD tag ]
 //!
-//! Plaintext is JSON: `{ "<account_uuid>": "<secret>" }`. Whole-file
-//! encryption is fine for the bounded account count this project
-//! targets (single user, ≤ a handful of accounts).
-//!
-//! Writes go through a temp file + atomic rename so a crash mid-write
-//! cannot leave a partially encrypted file on disk.
+//! The text inside is JSON: `{ "<account id>": "<secret>" }`.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::models::AccountId;
 
-use super::{sealed, Secret, SecretError, SecretStore};
+use super::{Secret, SecretError, SecretStore};
 
 const VERSION: u8 = 0x01;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
-/// Argon2id parameters used to derive the AES-256 key from the user's
-/// passphrase. The OWASP-recommended defaults take ~80 ms on a modern
-/// laptop; tests use [`KdfParams::insecure_for_tests`] so the suite
-/// stays under a second.
+/// Costs of the key that Argon2id makes from the passphrase.
 #[derive(Debug, Clone, Copy)]
-pub struct KdfParams {
-    /// Argon2 memory cost, in KiB.
-    pub mem_kib: u32,
-    /// Argon2 time cost (number of passes).
-    pub iterations: u32,
-    /// Argon2 parallelism (number of lanes).
-    pub parallelism: u32,
+pub(crate) struct KdfParams {
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
 }
 
 impl Default for KdfParams {
@@ -59,9 +49,8 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
-    /// Trivially-cheap params used in tests. Do not use in production:
-    /// the work factor is below the brute-force threshold.
-    pub fn insecure_for_tests() -> Self {
+    #[cfg(test)]
+    pub(crate) fn insecure_for_tests() -> Self {
         Self {
             mem_kib: Params::MIN_M_COST,
             iterations: Params::MIN_T_COST,
@@ -81,115 +70,96 @@ impl KdfParams {
     }
 }
 
-/// File-backed secret store. Cheap to clone (`Arc` inside).
-#[derive(Clone)]
-pub struct FileSecretStore {
-    inner: Arc<Inner>,
-}
+type Secrets = BTreeMap<AccountId, Secret>;
 
-struct Inner {
+/// A [`SecretStore`] in one encrypted file.
+pub struct FileSecretStore {
     path: PathBuf,
-    passphrase: Zeroizing<String>,
+    passphrase: Secret,
     kdf: KdfParams,
-    /// Serialises the read-modify-write cycle so concurrent puts don't
-    /// drop each other's writes.
-    write_lock: Mutex<()>,
+    /// Held while the file is read, changed and written again.
+    writing: Mutex<()>,
 }
 
 impl FileSecretStore {
-    /// Open (or create) a secret store at `path`. The file is not read
-    /// at open time — it is read lazily on first access. The
-    /// passphrase is used to derive the AES-256 key via Argon2id.
+    /// Use the file at `path`. It is made with the first secret.
     pub fn new(path: impl Into<PathBuf>, passphrase: impl Into<String>) -> Self {
         Self::with_params(path, passphrase, KdfParams::default())
     }
 
-    /// Construct a store with explicit Argon2 KDF parameters.
-    pub fn with_params(
+    /// Use other costs for the key. The file does not say which costs it has.
+    pub(crate) fn with_params(
         path: impl Into<PathBuf>,
         passphrase: impl Into<String>,
         kdf: KdfParams,
     ) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                path: path.into(),
-                passphrase: Zeroizing::new(passphrase.into()),
-                kdf,
-                write_lock: Mutex::new(()),
-            }),
+            path: path.into(),
+            passphrase: Zeroizing::new(passphrase.into()),
+            kdf,
+            writing: Mutex::new(()),
         }
     }
 
-    async fn read_map(&self) -> Result<BTreeMap<AccountId, String>, SecretError> {
-        let bytes = match tokio::fs::read(&self.inner.path).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(e) => return Err(SecretError::Io(e)),
-        };
-        if bytes.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        decrypt(&bytes, &self.inner.passphrase, &self.inner.kdf)
-    }
-
-    async fn write_map(&self, map: &BTreeMap<AccountId, String>) -> Result<(), SecretError> {
-        if let Some(parent) = self.inner.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
+    async fn read(&self) -> Result<Secrets, SecretError> {
+        match tokio::fs::read(&self.path).await {
+            Ok(bytes) if bytes.is_empty() => Ok(Secrets::new()),
+            Ok(bytes) => {
+                let (passphrase, kdf) = (self.passphrase.clone(), self.kdf);
+                // The key costs a lot of time on purpose.
+                tokio::task::spawn_blocking(move || decrypt(&bytes, &passphrase, &kdf)).await?
             }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Secrets::new()),
+            Err(error) => Err(error.into()),
         }
-        let payload = encrypt(map, &self.inner.passphrase, &self.inner.kdf)?;
-        let tmp = tmp_path(&self.inner.path);
-        tokio::fs::write(&tmp, &payload).await?;
-        // atomic on linux + macOS for same-fs renames
-        tokio::fs::rename(&tmp, &self.inner.path).await?;
+    }
+
+    /// Write a second file and put it in the place of the first, so that a
+    /// crash can not leave half a file.
+    async fn write(&self, secrets: Secrets) -> Result<(), SecretError> {
+        crate::paths::create_parent(&self.path)?;
+        let (passphrase, kdf) = (self.passphrase.clone(), self.kdf);
+        let encrypted = tokio::task::spawn_blocking(move || encrypt(&secrets, &passphrase, &kdf));
+        let payload = encrypted.await??;
+        let new = tmp_path(&self.path);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)
+            .await?;
+        file.write_all(&payload).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(&new, &self.path).await?;
         Ok(())
     }
 }
 
-impl sealed::Sealed for FileSecretStore {}
-
 #[async_trait]
 impl SecretStore for FileSecretStore {
-    async fn put(&self, account_id: AccountId, secret: Secret) -> Result<(), SecretError> {
-        // SAFETY: serialise read-modify-write of the encrypted secrets file;
-        // tokio::sync::Mutex is await-safe, so holding across .await is intentional.
-        let _guard = self.inner.write_lock.lock().await;
-        let mut map = self.read_map().await?;
-        map.insert(account_id, secret.as_str().to_string());
-        self.write_map(&map).await?;
-        // Wipe the in-memory copy of every secret before the map is
-        // freed so passwords don't linger on the heap.
-        for v in map.values_mut() {
-            v.zeroize();
-        }
-        Ok(())
+    async fn put(&self, account: AccountId, secret: Secret) -> Result<(), SecretError> {
+        let _guard = self.writing.lock().await;
+        let mut secrets = self.read().await?;
+        secrets.insert(account, secret);
+        self.write(secrets).await
     }
 
-    async fn get(&self, account_id: AccountId) -> Result<Option<Secret>, SecretError> {
-        let mut map = self.read_map().await?;
-        let found = map.get(&account_id).map(|s| Zeroizing::new(s.clone()));
-        // Wipe every decrypted value (including the one we just cloned out)
-        // before the map is freed so plaintext secrets don't linger on the
-        // heap — mirrors the put() path.
-        for v in map.values_mut() {
-            v.zeroize();
-        }
-        Ok(found)
+    async fn get(&self, account: AccountId) -> Result<Option<Secret>, SecretError> {
+        Ok(self.read().await?.remove(&account))
     }
 
-    async fn delete(&self, account_id: AccountId) -> Result<(), SecretError> {
-        // SAFETY: serialise read-modify-write of the encrypted secrets file;
-        // tokio::sync::Mutex is await-safe, so holding across .await is intentional.
-        let _guard = self.inner.write_lock.lock().await;
-        let mut map = self.read_map().await?;
-        if map.remove(&account_id).is_some() {
-            self.write_map(&map).await?;
+    async fn delete(&self, account: AccountId) -> Result<(), SecretError> {
+        let _guard = self.writing.lock().await;
+        let mut secrets = self.read().await?;
+        match secrets.remove(&account) {
+            Some(_) => self.write(secrets).await,
+            None => Ok(()),
         }
-        for v in map.values_mut() {
-            v.zeroize();
-        }
-        Ok(())
+    }
+
+    fn secret_ref(&self, account: AccountId) -> String {
+        format!("account:{account}")
     }
 }
 
@@ -211,11 +181,7 @@ fn derive_key(
     Ok(key)
 }
 
-fn encrypt(
-    map: &BTreeMap<AccountId, String>,
-    passphrase: &str,
-    kdf: &KdfParams,
-) -> Result<Vec<u8>, SecretError> {
+fn encrypt(secrets: &Secrets, passphrase: &str, kdf: &KdfParams) -> Result<Vec<u8>, SecretError> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::fill(&mut salt);
@@ -223,10 +189,11 @@ fn encrypt(
 
     let key = derive_key(passphrase, &salt, kdf)?;
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
-    let plaintext =
-        serde_json::to_vec(map).map_err(|e| SecretError::Decode(format!("serialise map: {e}")))?;
+    let plaintext = serde_json::to_vec(secrets)
+        .map(Zeroizing::new)
+        .map_err(|e| SecretError::Decode(format!("write json: {e}")))?;
     let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_ref())
+        .encrypt(&Nonce::from(nonce_bytes), plaintext.as_slice())
         .map_err(|e| SecretError::Crypto(format!("encrypt: {e}")))?;
 
     let mut out = Vec::with_capacity(1 + SALT_LEN + NONCE_LEN + ciphertext.len());
@@ -237,11 +204,7 @@ fn encrypt(
     Ok(out)
 }
 
-fn decrypt(
-    bytes: &[u8],
-    passphrase: &str,
-    kdf: &KdfParams,
-) -> Result<BTreeMap<AccountId, String>, SecretError> {
+fn decrypt(bytes: &[u8], passphrase: &str, kdf: &KdfParams) -> Result<Secrets, SecretError> {
     if bytes.len() < 1 + SALT_LEN + NONCE_LEN + 16 {
         return Err(SecretError::Decode("file too short".into()));
     }
@@ -259,7 +222,8 @@ fn decrypt(
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     let plaintext = cipher
         .decrypt(&Nonce::from(*nonce), ct)
-        .map_err(|_| SecretError::Crypto("aead authentication failed".into()))?;
+        .map(Zeroizing::new)
+        .map_err(|_| SecretError::Crypto("wrong passphrase or damaged file".into()))?;
     serde_json::from_slice(&plaintext)
         .map_err(|e| SecretError::Decode(format!("plaintext json: {e}")))
 }
@@ -385,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_puts_all_persist() {
         let dir = TempDir::new().unwrap();
-        let s = store(&dir, "p");
+        let s = std::sync::Arc::new(store(&dir, "p"));
         let mut handles = Vec::new();
         let ids: Vec<AccountId> = (0..16).map(|_| AccountId::new()).collect();
         for id in ids.iter().copied() {
@@ -413,7 +377,9 @@ mod tests {
         s.put(AccountId::new(), Zeroizing::new("v".into()))
             .await
             .unwrap();
-        assert!(nested.exists());
+        use std::os::unix::fs::PermissionsExt;
+        let mode = nested.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]

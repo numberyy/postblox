@@ -1,281 +1,152 @@
-//! Gmail OAuth2 + XOAUTH2 SASL helpers.
-//!
-//! The full Gmail authentication flow lives here: building the
-//! authorization URL ([`authorization_url`]), exchanging or refreshing
-//! tokens through the [`GoogleOAuth`] trait (and the production
-//! [`GoogleOAuthHttpClient`] impl), persisting the result through
-//! [`crate::secrets::SecretStore`] via [`load_stored_oauth`] /
-//! [`store_stored_oauth`], and finally formatting a Gmail-shaped
-//! XOAUTH2 SASL string for IMAP/SMTP via [`xoauth2_sasl_string`].
-//!
-//! Confidential fields ([`GoogleOAuthConfig::client_secret`],
-//! [`GoogleOAuthToken::access_token`], [`GoogleOAuthToken::refresh_token`])
-//! have hand-written `Debug` impls that print `<redacted>` so
-//! `tracing` and panic backtraces never leak secrets. Token bytes are
-//! also held in `zeroize::Zeroizing` buffers when they cross the
-//! reqwest boundary.
-//!
-//! Configuration is locked to the Gmail scope (`GMAIL_SCOPE`); other
-//! Google APIs are deliberately rejected at validate time so an
-//! over-scoped token can't slip through.
+//! Sign-in at Google for Gmail, and the tokens that come from it.
+
+use std::fmt;
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use std::time::Duration as StdDuration;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::models::AccountId;
 use crate::secrets::{SecretError, SecretStore};
 
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-/// OAuth scope string required for Gmail IMAP and SMTP access.
-pub const GMAIL_SCOPE: &str = "https://mail.google.com/";
-/// Default HTTP request timeout used when talking to the Google token endpoint.
-pub const DEFAULT_REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-const REFRESH_SKEW_SECONDS: i64 = 60;
-/// Upper bound on a token endpoint's reported `expires_in`. Google's
-/// access tokens live ~1h; capping at 24h keeps a hostile/buggy value
-/// from overflowing chrono arithmetic while never shortening a real one.
-const MAX_EXPIRES_IN_SECONDS: i64 = 24 * 60 * 60;
 
-/// OAuth2 client configuration for the Gmail flow.
-#[derive(Clone, PartialEq, Eq)]
+/// Permission for IMAP and SMTP.
+const SCOPE: &str = "https://mail.google.com/";
+
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+/// A token is renewed this long before it ends.
+const RENEW_BEFORE: Duration = Duration::seconds(60);
+
+/// Longest life of an access token that is believed. Google gives one hour;
+/// a much larger number would not fit into a date.
+const MAX_LIFE_SECONDS: i64 = 24 * 60 * 60;
+
+/// The application that the person made at Google.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleOAuthConfig {
-    /// OAuth2 client identifier issued by Google.
+    /// Public id.
     pub client_id: String,
-    /// OAuth2 client secret issued by Google.
+    /// Secret.
     pub client_secret: String,
-    /// Redirect URI registered with the OAuth2 client.
+    /// Address that the browser opens after the sign-in.
     pub redirect_uri: String,
-    /// Requested OAuth2 scopes (locked to a single Gmail scope today).
-    pub scopes: Vec<String>,
 }
 
-impl std::fmt::Debug for GoogleOAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for GoogleOAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoogleOAuthConfig")
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
             .field("redirect_uri", &self.redirect_uri)
-            .field("scopes", &self.scopes)
             .finish()
     }
 }
 
-impl GoogleOAuthConfig {
-    /// Build a Gmail-scoped OAuth2 config from the supplied client credentials.
-    pub fn gmail(
-        client_id: impl Into<String>,
-        client_secret: impl Into<String>,
-        redirect_uri: impl Into<String>,
-    ) -> Self {
-        Self {
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
-            redirect_uri: redirect_uri.into(),
-            scopes: vec![GMAIL_SCOPE.into()],
-        }
-    }
-
-    fn validate_for_auth_url(&self, state: &str) -> Result<(), GoogleOAuthError> {
-        validate_non_empty("client_id", &self.client_id)?;
-        validate_non_empty("redirect_uri", &self.redirect_uri)?;
-        validate_non_empty("state", state)?;
-        self.validate_gmail_scope()
-    }
-
-    fn validate_for_token_request(&self) -> Result<(), GoogleOAuthError> {
-        validate_non_empty("client_id", &self.client_id)?;
-        validate_non_empty("client_secret", &self.client_secret)?;
-        validate_non_empty("redirect_uri", &self.redirect_uri)?;
-        self.validate_gmail_scope()
-    }
-
-    fn validate_gmail_scope(&self) -> Result<(), GoogleOAuthError> {
-        if self.scopes.len() == 1 && self.scopes[0] == GMAIL_SCOPE {
-            return Ok(());
-        }
-        Err(GoogleOAuthError::InvalidInput(
-            "only the Gmail OAuth scope is supported".into(),
-        ))
+impl Drop for GoogleOAuthConfig {
+    fn drop(&mut self) {
+        self.client_secret.zeroize();
     }
 }
 
-/// OAuth2 access/refresh token pair returned by Google's token endpoint.
+/// The tokens for one account.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleOAuthToken {
-    /// Short-lived bearer token used to authenticate IMAP/SMTP sessions.
+    /// Signs in to IMAP and SMTP for about an hour.
     pub access_token: String,
-    /// Long-lived refresh token used to mint new access tokens.
+    /// Gets the next access token.
     pub refresh_token: String,
-    /// UTC instant at which the access token expires.
+    /// End of the access token.
     pub expires_at: DateTime<Utc>,
-    /// OAuth2 token type as reported by Google (typically `Bearer`).
-    pub token_type: String,
-    /// Granted scope string echoed by the token endpoint, if any.
-    pub scope: Option<String>,
 }
 
-impl std::fmt::Debug for GoogleOAuthToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for GoogleOAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoogleOAuthToken")
             .field("access_token", &"<redacted>")
             .field("refresh_token", &"<redacted>")
             .field("expires_at", &self.expires_at)
-            .field("token_type", &self.token_type)
-            .field("scope", &self.scope)
             .finish()
-    }
-}
-
-impl GoogleOAuthToken {
-    /// Whether the token should be refreshed before use given the current
-    /// instant (applies a 60-second skew to absorb clock drift).
-    pub fn needs_refresh(&self, now: DateTime<Utc>) -> bool {
-        self.expires_at <= now + Duration::seconds(REFRESH_SKEW_SECONDS)
     }
 }
 
 impl Drop for GoogleOAuthToken {
     fn drop(&mut self) {
-        // Tokens are deserialized into plain Strings; scrub the secret
-        // bytes on drop so access/refresh tokens don't linger on the heap.
-        use zeroize::Zeroize;
         self.access_token.zeroize();
         self.refresh_token.zeroize();
     }
 }
 
-/// Persisted OAuth2 bundle: the client config plus the latest token pair.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl GoogleOAuthToken {
+    /// Whether the access token ended or ends soon.
+    pub fn needs_refresh(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at <= now + RENEW_BEFORE
+    }
+}
+
+/// What the secret store keeps for a Google account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredGoogleOAuth {
-    /// OAuth2 client identifier.
-    pub client_id: String,
-    /// OAuth2 client secret.
-    pub client_secret: String,
-    /// Redirect URI registered for the client.
-    pub redirect_uri: String,
-    /// Granted OAuth2 scopes.
-    pub scopes: Vec<String>,
-    /// Most recently obtained access/refresh token pair.
+    /// The application.
+    #[serde(flatten)]
+    pub config: GoogleOAuthConfig,
+    /// The newest tokens.
     pub token: GoogleOAuthToken,
 }
 
-impl Drop for StoredGoogleOAuth {
-    fn drop(&mut self) {
-        // Scrub the client secret on drop; the contained token wipes its
-        // own access/refresh bytes via its Drop impl.
-        use zeroize::Zeroize;
-        self.client_secret.zeroize();
-    }
-}
-
-impl std::fmt::Debug for StoredGoogleOAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredGoogleOAuth")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
-            .field("redirect_uri", &self.redirect_uri)
-            .field("scopes", &self.scopes)
-            .field("token", &self.token)
-            .finish()
-    }
-}
-
-impl StoredGoogleOAuth {
-    /// Assemble a stored bundle from a config + token.
-    pub fn new(config: GoogleOAuthConfig, token: GoogleOAuthToken) -> Self {
-        Self {
-            client_id: config.client_id,
-            client_secret: config.client_secret,
-            redirect_uri: config.redirect_uri,
-            scopes: config.scopes,
-            token,
-        }
-    }
-
-    /// Reconstruct the [`GoogleOAuthConfig`] embedded in this stored bundle.
-    pub fn config(&self) -> GoogleOAuthConfig {
-        GoogleOAuthConfig {
-            client_id: self.client_id.clone(),
-            client_secret: self.client_secret.clone(),
-            redirect_uri: self.redirect_uri.clone(),
-            scopes: self.scopes.clone(),
-        }
-    }
-}
-
-/// Error returned by the Google OAuth helpers and the [`GoogleOAuth`] trait.
+/// Why a sign-in or a renewal failed.
 #[derive(Debug, Error)]
 pub enum GoogleOAuthError {
-    /// Caller-supplied input failed validation (missing field, bad scope, etc.).
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
-
-    /// Token endpoint omitted a refresh token and no prior value was available.
-    #[error("oauth response did not include refresh token")]
+    /// Google gave no token for the time after the first hour.
+    #[error("google did not send a refresh token")]
     MissingRefreshToken,
 
-    /// Token endpoint responded with a non-2xx HTTP status.
-    #[error("oauth token endpoint returned status {0}")]
+    /// Google refused, for example because the person withdrew the access.
+    #[error("google answered with status {0}")]
     HttpStatus(u16),
 
-    /// Lower-level HTTP transport error (network, TLS, timeout, JSON decode).
+    /// Google was not reachable, or its answer was not readable.
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
 
-    /// Underlying [`SecretStore`] returned an error while loading or storing.
+    /// The secret store failed.
     #[error("secret store: {0}")]
     Secret(#[from] SecretError),
 
-    /// Stored payload failed to decode from JSON.
-    #[error("decode: {0}")]
-    Decode(String),
+    /// The stored text is not what [`store_stored_oauth`] writes.
+    #[error("stored sign-in: {0}")]
+    Decode(#[from] serde_json::Error),
 }
 
-/// Asynchronous Gmail OAuth2 client used to obtain and refresh tokens.
+/// Gets tokens from Google. Tests replace it.
 #[async_trait::async_trait]
 pub trait GoogleOAuth: Send + Sync {
-    /// Exchange an authorization `code` for a fresh access/refresh token pair.
+    /// Turn the code from the browser into tokens. A code works once.
     ///
     /// # Errors
     ///
-    /// Returns:
-    /// - [`GoogleOAuthError::InvalidInput`] if `config` is missing
-    ///   `client_id`/`client_secret`/`redirect_uri`, declares a non-Gmail
-    ///   scope, or `code` is empty, or the token endpoint returns a
-    ///   non-positive `expires_in`.
-    /// - [`GoogleOAuthError::HttpStatus`] if Google's token endpoint
-    ///   responds with a non-2xx HTTP status.
-    /// - [`GoogleOAuthError::Http`] if the request itself fails (network,
-    ///   TLS, timeout, JSON decode).
-    /// - [`GoogleOAuthError::MissingRefreshToken`] if the response omits a
-    ///   refresh token (Google requires `prompt=consent` + `access_type=offline`).
+    /// Returns [`GoogleOAuthError::HttpStatus`] when Google refuses the
+    /// code, [`GoogleOAuthError::MissingRefreshToken`] when the answer has
+    /// no refresh token, and [`GoogleOAuthError::Http`] for everything else.
     async fn exchange_code(
         &self,
         config: &GoogleOAuthConfig,
         code: &str,
     ) -> Result<GoogleOAuthToken, GoogleOAuthError>;
 
-    /// Exchange an existing refresh token for a fresh access token, reusing
-    /// the prior refresh token if Google omits a new one.
+    /// Get a new access token. The refresh token stays when Google sends no
+    /// other one.
     ///
     /// # Errors
     ///
-    /// Returns:
-    /// - [`GoogleOAuthError::InvalidInput`] if `config` is missing
-    ///   `client_id`/`client_secret`/`redirect_uri`, declares a non-Gmail
-    ///   scope, or `token.refresh_token` is empty, or the token endpoint
-    ///   returns a non-positive `expires_in`.
-    /// - [`GoogleOAuthError::HttpStatus`] if Google's token endpoint
-    ///   responds with a non-2xx HTTP status (e.g. revoked refresh token).
-    /// - [`GoogleOAuthError::Http`] if the request itself fails (network,
-    ///   TLS, timeout, JSON decode).
-    /// - [`GoogleOAuthError::MissingRefreshToken`] if neither the response
-    ///   nor the previous token carry a non-empty refresh token.
+    /// Returns [`GoogleOAuthError::HttpStatus`] when Google does not accept
+    /// the refresh token any more, and [`GoogleOAuthError::Http`] for
+    /// everything else.
     async fn refresh_token(
         &self,
         config: &GoogleOAuthConfig,
@@ -283,85 +154,56 @@ pub trait GoogleOAuth: Send + Sync {
     ) -> Result<GoogleOAuthToken, GoogleOAuthError>;
 }
 
-/// Production [`GoogleOAuth`] implementation backed by `reqwest`.
-#[derive(Clone)]
+/// The real [`GoogleOAuth`].
 pub struct GoogleOAuthHttpClient {
     http: reqwest::Client,
     token_endpoint: String,
 }
 
-impl Default for GoogleOAuthHttpClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GoogleOAuthHttpClient {
-    /// Production constructor: every caller shares one
-    /// connection-pooled `reqwest::Client` via the module-scoped
-    /// `OnceLock` (E-M1).
+    /// Use the token endpoint of Google.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics with a `BUG:` message if `reqwest::ClientBuilder::build`
-    /// fails on the cached default client (programming error: the
-    /// builder accepts the plain timeout config and the platform
-    /// rustls TLS provider must be available). On a healthy production
-    /// system this never fires.
-    pub fn new() -> Self {
-        // Test-only constructors below stay isolated so they can apply
-        // custom timeouts/endpoints without contaminating the cached
-        // client.
-        Self {
-            http: shared_http_client().clone(),
-            token_endpoint: TOKEN_ENDPOINT.into(),
-        }
+    /// Returns [`GoogleOAuthError::Http`] when TLS is not available.
+    pub fn new() -> Result<Self, GoogleOAuthError> {
+        Self::at(TOKEN_ENDPOINT.into(), REQUEST_TIMEOUT)
     }
 
-    /// Override the token endpoint (test/staging) while keeping the
-    /// default request timeout.
-    ///
-    /// # Panics
-    ///
-    /// Panics with a `BUG:` message if the `reqwest::Client` builder
-    /// fails on the supplied timeout (see [`Self::new`]).
-    pub fn with_token_endpoint(token_endpoint: impl Into<String>) -> Self {
-        Self::with_token_endpoint_and_timeout(token_endpoint, DEFAULT_REQUEST_TIMEOUT)
+    fn at(token_endpoint: String, timeout: StdDuration) -> Result<Self, GoogleOAuthError> {
+        Ok(Self {
+            http: reqwest::Client::builder().timeout(timeout).build()?,
+            token_endpoint,
+        })
     }
 
-    /// Override the token endpoint and request timeout.
-    ///
-    /// # Panics
-    ///
-    /// Panics with a `BUG:` message if `reqwest::ClientBuilder::build`
-    /// fails on the supplied timeout (programming error: the builder
-    /// accepts the plain timeout config and the platform TLS provider
-    /// must be available).
-    pub fn with_token_endpoint_and_timeout(
-        token_endpoint: impl Into<String>,
-        timeout: StdDuration,
-    ) -> Self {
-        Self {
-            http: bounded_http_client(timeout),
-            token_endpoint: token_endpoint.into(),
-        }
-    }
-
-    async fn post_token_form(
+    async fn request(
         &self,
+        config: &GoogleOAuthConfig,
         form: &[(&str, &str)],
-    ) -> Result<TokenEndpointResponse, GoogleOAuthError> {
-        let response = self
-            .http
-            .post(&self.token_endpoint)
-            .form(form)
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(GoogleOAuthError::HttpStatus(status.as_u16()));
+        old_refresh_token: Option<&str>,
+    ) -> Result<GoogleOAuthToken, GoogleOAuthError> {
+        let client = [
+            ("client_id", config.client_id.as_str()),
+            ("client_secret", config.client_secret.as_str()),
+        ];
+        let form = [&client, form].concat();
+        let response = self.http.post(&self.token_endpoint).form(&form);
+        let response = response.send().await?;
+        if !response.status().is_success() {
+            return Err(GoogleOAuthError::HttpStatus(response.status().as_u16()));
         }
-        Ok(response.json::<TokenEndpointResponse>().await?)
+        let answer: TokenAnswer = response.json().await?;
+        let life = Duration::seconds(answer.expires_in.clamp(0, MAX_LIFE_SECONDS));
+        Ok(GoogleOAuthToken {
+            access_token: answer.access_token,
+            refresh_token: answer
+                .refresh_token
+                .filter(|token| !token.is_empty())
+                .or_else(|| old_refresh_token.map(String::from))
+                .ok_or(GoogleOAuthError::MissingRefreshToken)?,
+            expires_at: Utc::now() + life,
+        })
     }
 }
 
@@ -372,18 +214,12 @@ impl GoogleOAuth for GoogleOAuthHttpClient {
         config: &GoogleOAuthConfig,
         code: &str,
     ) -> Result<GoogleOAuthToken, GoogleOAuthError> {
-        config.validate_for_token_request()?;
-        validate_non_empty("code", code)?;
-        let response = self
-            .post_token_form(&[
-                ("client_id", config.client_id.as_str()),
-                ("client_secret", config.client_secret.as_str()),
-                ("code", code),
-                ("grant_type", "authorization_code"),
-                ("redirect_uri", config.redirect_uri.as_str()),
-            ])
-            .await?;
-        response.into_token(None)
+        let form = [
+            ("code", code),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", config.redirect_uri.as_str()),
+        ];
+        self.request(config, &form, None).await
     }
 
     async fn refresh_token(
@@ -391,252 +227,136 @@ impl GoogleOAuth for GoogleOAuthHttpClient {
         config: &GoogleOAuthConfig,
         token: &GoogleOAuthToken,
     ) -> Result<GoogleOAuthToken, GoogleOAuthError> {
-        config.validate_for_token_request()?;
-        validate_non_empty("refresh_token", &token.refresh_token)?;
-        let response = self
-            .post_token_form(&[
-                ("client_id", config.client_id.as_str()),
-                ("client_secret", config.client_secret.as_str()),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", token.refresh_token.as_str()),
-            ])
-            .await?;
-        response.into_token(Some(token.refresh_token.as_str()))
+        let old = token.refresh_token.as_str();
+        let form = [("grant_type", "refresh_token"), ("refresh_token", old)];
+        self.request(config, &form, Some(old)).await
     }
 }
 
 #[derive(Deserialize)]
-struct TokenEndpointResponse {
+struct TokenAnswer {
     access_token: String,
     expires_in: i64,
-    #[serde(default)]
     refresh_token: Option<String>,
-    #[serde(default = "default_token_type")]
-    token_type: String,
-    #[serde(default)]
-    scope: Option<String>,
 }
 
-impl TokenEndpointResponse {
-    fn into_token(
-        self,
-        existing_refresh_token: Option<&str>,
-    ) -> Result<GoogleOAuthToken, GoogleOAuthError> {
-        validate_non_empty("access_token", &self.access_token)?;
-        if self.expires_in <= 0 {
-            return Err(GoogleOAuthError::InvalidInput(
-                "expires_in must be positive".into(),
-            ));
-        }
-        // Clamp to a sane ceiling before any chrono arithmetic: a hostile
-        // or buggy token endpoint returning e.g. i64::MAX would otherwise
-        // overflow `Duration::seconds` / `DateTime + Duration` and panic
-        // the daemon task (fatal under `panic = "abort"`).
-        let expires_in = self.expires_in.min(MAX_EXPIRES_IN_SECONDS);
-        let expires_at = Utc::now()
-            .checked_add_signed(Duration::seconds(expires_in))
-            .ok_or_else(|| GoogleOAuthError::InvalidInput("expires_in out of range".into()))?;
-        let refresh_token = match (self.refresh_token, existing_refresh_token) {
-            (Some(refresh_token), _) if !refresh_token.is_empty() => refresh_token,
-            (_, Some(refresh_token)) if !refresh_token.is_empty() => refresh_token.to_string(),
-            _ => return Err(GoogleOAuthError::MissingRefreshToken),
-        };
-        Ok(GoogleOAuthToken {
-            access_token: self.access_token,
-            refresh_token,
-            expires_at,
-            token_type: self.token_type,
-            scope: self.scope,
-        })
-    }
+/// The address where the person signs in. Google sends `state` back.
+pub fn authorization_url(config: &GoogleOAuthConfig, state: &str) -> Url {
+    let mut url = Url::parse(AUTH_ENDPOINT).expect("BUG: a constant is not an address");
+    url.query_pairs_mut()
+        .append_pair("client_id", &config.client_id)
+        .append_pair("redirect_uri", &config.redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", SCOPE)
+        .append_pair("state", state)
+        // Without these two, Google sends no refresh token.
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent");
+    url
 }
 
-fn default_token_type() -> String {
-    "Bearer".into()
-}
-
-fn bounded_http_client(timeout: StdDuration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .expect("BUG: reqwest client builder accepts plain timeout config")
-}
-
-// Module-scoped cache so all production `GoogleOAuthHttpClient::new()` call
-// sites share one connection pool (E-M1). `reqwest::Client` is internally
-// reference-counted, so cloning the cached handle is cheap.
-fn shared_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| bounded_http_client(DEFAULT_REQUEST_TIMEOUT))
-}
-
-/// Build the Google OAuth2 authorization URL for the configured Gmail flow.
-///
-/// # Errors
-///
-/// Returns [`GoogleOAuthError::InvalidInput`] if `config.client_id` or
-/// `config.redirect_uri` is empty, `state` is empty, or the configured
-/// scopes are anything other than the single Gmail scope.
-pub fn authorization_url(
-    config: &GoogleOAuthConfig,
-    state: &str,
-) -> Result<String, GoogleOAuthError> {
-    config.validate_for_auth_url(state)?;
-    let scope = config.scopes.join(" ");
-    let params = [
-        ("client_id", config.client_id.as_str()),
-        ("redirect_uri", config.redirect_uri.as_str()),
-        ("response_type", "code"),
-        ("scope", scope.as_str()),
-        ("state", state),
-        ("access_type", "offline"),
-        ("prompt", "consent"),
-    ];
-    let query = params
-        .iter()
-        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&");
-    Ok(format!("{AUTH_ENDPOINT}?{query}"))
-}
-
-/// Format the SASL XOAUTH2 client response expected by Gmail's IMAP/SMTP
-/// endpoints.
+/// The text that signs in with a token, for IMAP and SMTP.
 pub fn xoauth2_sasl_string(username: &str, access_token: &str) -> String {
     format!("user={username}\x01auth=Bearer {access_token}\x01\x01")
 }
 
-/// Load a previously stored Gmail OAuth bundle from the [`SecretStore`].
-///
-/// Returns `Ok(None)` if no entry exists for `account_id`.
+/// Load the sign-in of an account, if there is one.
 ///
 /// # Errors
 ///
-/// Returns:
-/// - [`GoogleOAuthError::Secret`] if the secret backend cannot read the
-///   stored value (see [`SecretError`]).
-/// - [`GoogleOAuthError::Decode`] if the stored payload is not valid
-///   [`StoredGoogleOAuth`] JSON.
+/// Returns [`GoogleOAuthError::Secret`] if the store fails and
+/// [`GoogleOAuthError::Decode`] if it has something else for the account.
 pub async fn load_stored_oauth(
     secrets: &dyn SecretStore,
     account_id: AccountId,
 ) -> Result<Option<StoredGoogleOAuth>, GoogleOAuthError> {
-    let Some(secret) = secrets.get(account_id).await? else {
-        return Ok(None);
-    };
-    serde_json::from_str(secret.as_str())
-        .map(Some)
-        .map_err(|e| GoogleOAuthError::Decode(format!("stored oauth json: {e}")))
+    match secrets.get(account_id).await? {
+        Some(secret) => Ok(Some(serde_json::from_str(&secret)?)),
+        None => Ok(None),
+    }
 }
 
-/// Persist a Gmail OAuth bundle into the [`SecretStore`], overwriting any
-/// prior value for `account_id`.
+/// Store the sign-in of an account.
 ///
 /// # Errors
 ///
-/// Returns:
-/// - [`GoogleOAuthError::Decode`] if `stored` cannot be serialised to
-///   JSON (treated as an encoding failure since the type is `Serialize`).
-/// - [`GoogleOAuthError::Secret`] if the secret backend rejects the
-///   write (see [`SecretError`]).
+/// Returns [`GoogleOAuthError::Secret`] if the store fails.
 pub async fn store_stored_oauth(
     secrets: &dyn SecretStore,
     account_id: AccountId,
     stored: &StoredGoogleOAuth,
 ) -> Result<(), GoogleOAuthError> {
-    let json = serde_json::to_string(stored)
-        .map_err(|e| GoogleOAuthError::Decode(format!("stored oauth json: {e}")))?;
-    secrets.put(account_id, Zeroizing::new(json)).await?;
-    Ok(())
-}
-
-fn validate_non_empty(field: &str, value: &str) -> Result<(), GoogleOAuthError> {
-    if value.trim().is_empty() {
-        Err(GoogleOAuthError::InvalidInput(format!(
-            "{field} must be non-empty"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::new();
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(char::from(b));
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    let text = Zeroizing::new(serde_json::to_string(stored)?);
+    Ok(secrets.put(account_id, text).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::file::{FileSecretStore, KdfParams};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn config() -> GoogleOAuthConfig {
-        GoogleOAuthConfig::gmail("client id", "client secret", "http://127.0.0.1/callback")
+        GoogleOAuthConfig {
+            client_id: "client id".into(),
+            client_secret: "client-secret".into(),
+            redirect_uri: "http://127.0.0.1/callback".into(),
+        }
+    }
+
+    fn token(expires_at: DateTime<Utc>) -> GoogleOAuthToken {
+        GoogleOAuthToken {
+            access_token: "old-access".into(),
+            refresh_token: "old-refresh".into(),
+            expires_at,
+        }
+    }
+
+    /// A server that gives one answer. The task returns the request.
+    async fn serve(answer: String) -> (GoogleOAuthHttpClient, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let request = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let size = stream.read(&mut request).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..size]).into_owned()
+        });
+        let client = GoogleOAuthHttpClient::at(endpoint, REQUEST_TIMEOUT).unwrap();
+        (client, request)
+    }
+
+    fn ok(body: &str) -> String {
+        let size = body.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}")
     }
 
     #[test]
-    fn test_authorization_url_encodes_google_params_and_state() {
-        let url = authorization_url(&config(), "state/with space").unwrap();
-        assert!(url.starts_with(AUTH_ENDPOINT));
-        assert!(url.contains("client_id=client%20id"));
-        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback"));
-        assert!(url.contains("scope=https%3A%2F%2Fmail.google.com%2F"));
-        assert!(url.contains("state=state%2Fwith%20space"));
-        assert!(url.contains("access_type=offline"));
-        assert!(url.contains("prompt=consent"));
-        assert!(!url.contains("include_granted_scopes"));
+    fn test_authorization_url_encodes_every_value() {
+        let url = authorization_url(&config(), "state/with &=");
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        for (name, value) in [
+            ("client_id", "client id"),
+            ("redirect_uri", "http://127.0.0.1/callback"),
+            ("scope", "https://mail.google.com/"),
+            ("state", "state/with &="),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+        ] {
+            assert!(pairs.contains(&(name.into(), value.into())), "{name}");
+        }
     }
 
     #[test]
-    fn test_authorization_url_rejects_empty_state() {
-        let err = authorization_url(&config(), " ").unwrap_err();
-        assert!(matches!(err, GoogleOAuthError::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_authorization_url_rejects_non_gmail_scope() {
-        let mut config = config();
-        config.scopes = vec!["openid".into()];
-        let err = authorization_url(&config, "state").unwrap_err();
-        assert!(matches!(err, GoogleOAuthError::InvalidInput(_)));
-    }
-
-    #[test]
-    fn test_oauth_debug_redacts_secret_material() {
-        let mut config = config();
-        config.client_secret = "client-secret-value".into();
-        let token = GoogleOAuthToken {
-            access_token: "access-secret-value".into(),
-            refresh_token: "refresh-secret-value".into(),
-            expires_at: Utc::now() + Duration::seconds(3600),
-            token_type: "Bearer".into(),
-            scope: None,
+    fn test_debug_hides_secrets() {
+        let stored = StoredGoogleOAuth {
+            config: config(),
+            token: token(Utc::now()),
         };
-        let stored = StoredGoogleOAuth::new(config.clone(), token.clone());
-        let printed = format!("{config:?} {token:?} {stored:?}");
-
-        assert!(printed.contains("<redacted>"));
-        assert!(!printed.contains("client-secret-value"));
-        assert!(!printed.contains("access-secret-value"));
-        assert!(!printed.contains("refresh-secret-value"));
-    }
-
-    #[test]
-    fn test_shared_http_client_returns_same_handle_across_calls() {
-        // E-M1: every production `GoogleOAuthHttpClient::new()` must reuse
-        // the same module-scoped client so the connection pool is shared.
-        let first = shared_http_client() as *const reqwest::Client;
-        let second = shared_http_client() as *const reqwest::Client;
-        assert!(std::ptr::eq(first, second));
+        let printed = format!("{stored:?}");
+        for secret in ["client-secret", "old-access", "old-refresh"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
     }
 
     #[test]
@@ -648,145 +368,74 @@ mod tests {
     }
 
     #[test]
-    fn test_token_needs_refresh_before_expiry_skew() {
+    fn test_token_is_renewed_shortly_before_its_end() {
         let now = Utc::now();
-        let token = GoogleOAuthToken {
-            access_token: "a".into(),
-            refresh_token: "r".into(),
-            expires_at: now + Duration::seconds(30),
-            token_type: "Bearer".into(),
-            scope: None,
-        };
-        assert!(token.needs_refresh(now));
+        assert!(token(now + Duration::seconds(30)).needs_refresh(now));
+        assert!(!token(now + Duration::seconds(120)).needs_refresh(now));
+    }
 
-        // Construct explicitly rather than via `..token`: GoogleOAuthToken
-        // implements Drop (to zeroize tokens), so functional-record-update
-        // can't move the remaining fields out.
-        let token = GoogleOAuthToken {
-            access_token: token.access_token.clone(),
-            refresh_token: token.refresh_token.clone(),
-            expires_at: now + Duration::seconds(120),
-            token_type: token.token_type.clone(),
-            scope: token.scope.clone(),
-        };
-        assert!(!token.needs_refresh(now));
+    #[test]
+    fn test_sign_in_stored_by_the_first_release_is_readable() {
+        let text = r#"{"client_id":"a","client_secret":"b","redirect_uri":"c",
+            "scopes":["https://mail.google.com/"],"token":{"access_token":"d",
+            "refresh_token":"e","expires_at":"2026-01-31T12:00:00Z",
+            "token_type":"Bearer","scope":null}}"#;
+        let stored: StoredGoogleOAuth = serde_json::from_str(text).unwrap();
+        assert_eq!(stored.config.client_secret, "b");
+        assert_eq!(stored.token.refresh_token, "e");
     }
 
     #[tokio::test]
-    async fn test_code_exchange_posts_form_and_requires_code() {
-        let client = GoogleOAuthHttpClient::with_token_endpoint("http://127.0.0.1:9/token");
-        let err = client.exchange_code(&config(), "").await.unwrap_err();
-        assert!(matches!(err, GoogleOAuthError::InvalidInput(_)));
-
-        let (endpoint, request) = serve_once(
-            r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600,"token_type":"Bearer","scope":"https://mail.google.com/"}"#,
-        )
-        .await;
-        let client = GoogleOAuthHttpClient::with_token_endpoint(endpoint);
-        let token = client.exchange_code(&config(), "code-123").await.unwrap();
-        assert_eq!(token.access_token, "access");
-        assert_eq!(token.refresh_token, "refresh");
+    async fn test_code_becomes_tokens_with_a_believable_end() {
+        let body =
+            r#"{"access_token":"a","refresh_token":"r","expires_in":9223372036854775807,"x":1}"#;
+        let (client, request) = serve(ok(body)).await;
+        let token = client.exchange_code(&config(), "code-1").await.unwrap();
+        assert_eq!((&*token.access_token, &*token.refresh_token), ("a", "r"));
+        assert!(token.expires_at <= Utc::now() + Duration::days(1));
         let request = request.await.unwrap();
-        assert!(request.contains("POST /token HTTP/1.1"));
-        assert!(request.contains("grant_type=authorization_code"));
-        assert!(request.contains("code=code-123"));
-        assert!(request.contains("client_id=client+id"));
+        for part in [
+            "POST /token",
+            "grant_type=authorization_code",
+            "code=code-1",
+            "client_id=client+id",
+        ] {
+            assert!(request.contains(part), "{part}");
+        }
     }
 
     #[tokio::test]
-    async fn test_refresh_keeps_existing_refresh_token_when_google_omits_it() {
-        let (endpoint, request) =
-            serve_once(r#"{"access_token":"fresh","expires_in":3600,"token_type":"Bearer"}"#).await;
-        let client = GoogleOAuthHttpClient::with_token_endpoint(endpoint);
-        let old = GoogleOAuthToken {
-            access_token: "old".into(),
-            refresh_token: "refresh-old".into(),
-            expires_at: Utc::now() - Duration::seconds(1),
-            token_type: "Bearer".into(),
-            scope: None,
-        };
-
-        let token = client.refresh_token(&config(), &old).await.unwrap();
-        assert_eq!(token.access_token, "fresh");
-        assert_eq!(token.refresh_token, "refresh-old");
+    async fn test_refresh_keeps_the_refresh_token_when_google_sends_none() {
+        let (client, request) = serve(ok(r#"{"access_token":"new","expires_in":3600}"#)).await;
+        let old = token(Utc::now());
+        let new = client.refresh_token(&config(), &old).await.unwrap();
+        assert_eq!(
+            (&*new.access_token, &*new.refresh_token),
+            ("new", "old-refresh")
+        );
+        assert!(!new.needs_refresh(Utc::now()));
         let request = request.await.unwrap();
-        assert!(request.contains("grant_type=refresh_token"));
-        assert!(request.contains("refresh_token=refresh-old"));
+        assert!(request.contains("grant_type=refresh_token&refresh_token=old-refresh"));
     }
 
     #[tokio::test]
-    async fn test_token_request_uses_bounded_timeout() {
-        let (endpoint, handle) = serve_without_response().await;
-        let client = GoogleOAuthHttpClient::with_token_endpoint_and_timeout(
-            endpoint,
-            StdDuration::from_millis(20),
-        );
+    async fn test_failures_say_what_happened() {
+        let (client, _) = serve(ok(r#"{"access_token":"a","expires_in":3600}"#)).await;
+        let error = client.exchange_code(&config(), "x").await.unwrap_err();
+        assert!(matches!(error, GoogleOAuthError::MissingRefreshToken));
 
-        let err = tokio::time::timeout(
-            StdDuration::from_secs(1),
-            client.exchange_code(&config(), "code-123"),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
-        handle.abort();
-
-        assert!(matches!(err, GoogleOAuthError::Http(err) if err.is_timeout()));
+        let refused = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let (client, _) = serve(refused.into()).await;
+        let error = client.exchange_code(&config(), "x").await.unwrap_err();
+        assert!(matches!(error, GoogleOAuthError::HttpStatus(400)));
     }
 
     #[tokio::test]
-    async fn test_store_load_oauth_secret_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FileSecretStore::with_params(
-            dir.path().join("secrets.bin"),
-            "test",
-            KdfParams::insecure_for_tests(),
-        );
-        let id = AccountId::new();
-        let stored = StoredGoogleOAuth::new(
-            config(),
-            GoogleOAuthToken {
-                access_token: "access".into(),
-                refresh_token: "refresh".into(),
-                expires_at: Utc::now() + Duration::seconds(3600),
-                token_type: "Bearer".into(),
-                scope: None,
-            },
-        );
-
-        store_stored_oauth(&store, id, &stored).await.unwrap();
-        let loaded = load_stored_oauth(&store, id).await.unwrap().unwrap();
-        assert_eq!(loaded, stored);
-    }
-
-    async fn serve_once(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            request
-        });
-        (format!("http://{addr}/token"), handle)
-    }
-
-    async fn serve_without_response() -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            tokio::time::sleep(StdDuration::from_secs(5)).await;
-        });
-        (format!("http://{addr}/token"), handle)
+    async fn test_request_ends_when_google_does_not_answer() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", silent.local_addr().unwrap());
+        let client = GoogleOAuthHttpClient::at(endpoint, StdDuration::from_millis(20)).unwrap();
+        let error = client.exchange_code(&config(), "x").await.unwrap_err();
+        assert!(matches!(error, GoogleOAuthError::Http(error) if error.is_timeout()));
     }
 }

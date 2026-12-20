@@ -1,871 +1,795 @@
-//! Full-text search over messages via FTS5.
+//! Search and listing over all messages.
 //!
-//! The FTS5 query syntax is exposed verbatim. We wrap quoting so callers
-//! can pass user-typed strings without worrying about FTS reserved
-//! tokens.
+//! People and agents use one query language: words, `"exact phrases"`, and
+//! `from:`, `to:`, `subject:`, `in:`, `is:`, `has:`, `after:`, `before:`. A
+//! `-` in front of a part removes what it finds.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
-use crate::db::messages::message_summary_cols;
+use crate::db::messages::{is_best_copy, message_summary_cols};
 use crate::db::DbError;
-use crate::models::{AccountId, FolderId, MessageSummary, ThreadId};
+use crate::models::{AccountId, FolderId, FolderRole, MessageSummary};
 
-/// `\Seen` marks a message as read; absence means unread. Stored as a
-/// JSON-array entry in `messages.flags`.
-const SEEN_FLAG: &str = "\\Seen";
+/// Most rows that one search returns.
+pub const MAX_LIMIT: i64 = 200;
 
-/// Quote a user-supplied search term so FTS5 treats it as a phrase and
-/// won't choke on punctuation like `@`, `:`, or `-`.
-pub fn quote_term(term: &str) -> String {
-    let escaped = term.replace('"', "\"\"");
-    format!("\"{escaped}\"")
+/// Where to look.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Place {
+    /// Every folder except trash and spam. A message that is in more than
+    /// one folder is found once.
+    #[default]
+    Mail,
+    /// Every folder.
+    Anywhere,
+    /// Folders with this role, or with this name.
+    Named(String),
 }
 
-/// Run an FTS5 MATCH against `messages_fts`, joining back to messages.
-/// Results are ordered by FTS rank (BM25). Results are unfiltered by
-/// account/folder; callers can post-filter with the IDs they care about.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails — most
-/// commonly an FTS5 syntax error in `fts_query` (use [`quote_term`] to
-/// neutralise user input), but also any other SQLite error.
-pub async fn search(
-    pool: &SqlitePool,
-    fts_query: &str,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<MessageSummary>, DbError> {
-    search_scoped(pool, fts_query, None, limit, offset).await
+/// A parsed query. An empty one lists the newest mail.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Query {
+    /// Expression for the full-text index, empty for none.
+    text: String,
+    /// Only these accounts, or every account.
+    pub accounts: Option<Vec<AccountId>>,
+    /// Where to look.
+    pub place: Place,
+    /// Not in a folder with one of these roles or names.
+    outside: Vec<String>,
+    /// Text that the index can not find.
+    parts: Vec<Part>,
+    /// Not older than this.
+    after: Option<DateTime<Utc>>,
+    /// Older than this.
+    before: Option<DateTime<Utc>>,
+    has_attachment: Option<bool>,
+    unread: Option<bool>,
+    starred: Option<bool>,
+    new_sender: Option<bool>,
 }
 
-#[cfg(test)]
-const SEARCH_COLS: &str = message_summary_cols!("m.");
+/// Text to look for inside fields.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    fields: &'static [&'static str],
+    text: String,
+    is_wanted: bool,
+}
 
-const SEARCH_BY_ACCOUNT_QUERY: &str = concat!(
-    "SELECT ",
-    message_summary_cols!("m."),
-    " FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-     WHERE messages_fts MATCH ? AND m.account_id = ? \
-     ORDER BY rank LIMIT ? OFFSET ?"
-);
+const FROM: &[&str] = &["m.from_addr", "m.from_name"];
+const TO: &[&str] = &["m.to_addrs", "m.cc_addrs"];
+const SUBJECT: &[&str] = &["m.subject"];
+/// The fields of the index.
+const INDEXED: &[&str] = &[
+    "m.subject",
+    "m.from_name",
+    "m.from_addr",
+    "m.to_addrs",
+    "m.text_body",
+];
 
-const SEARCH_ALL_QUERY: &str = concat!(
-    "SELECT ",
-    message_summary_cols!("m."),
-    " FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-     WHERE messages_fts MATCH ? \
-     ORDER BY rank LIMIT ? OFFSET ?"
-);
+/// One result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct SearchHit {
+    /// The message.
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub message: MessageSummary,
+    /// Name of its folder.
+    pub folder_name: String,
+    /// Number of attached files.
+    pub attachment_count: i64,
+    /// Whether the sender waits in the screener.
+    pub is_new_sender: bool,
+}
 
-/// Like [`search`], but optionally restricts hits to a specific account.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails — most
-/// commonly an FTS5 syntax error in `fts_query` (use [`quote_term`] to
-/// neutralise user input), but also any other SQLite error.
-pub async fn search_scoped(
-    pool: &SqlitePool,
-    fts_query: &str,
-    account_id: Option<AccountId>,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<MessageSummary>, DbError> {
-    let limit = limit.clamp(1, 500);
-    let offset = offset.max(0);
-    match account_id {
-        Some(account_id) => Ok(sqlx::query_as(SEARCH_BY_ACCOUNT_QUERY)
-            .bind(fts_query)
-            .bind(account_id)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?),
-        None => Ok(sqlx::query_as(SEARCH_ALL_QUERY)
-            .bind(fts_query)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?),
+impl Query {
+    /// Read a query as a person writes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the person when the value of an operator is
+    /// not valid.
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let mut query = Self::default();
+        let mut wanted = Vec::new();
+        let mut unwanted = Vec::new();
+        for token in tokens(input) {
+            let negated = token.negated;
+            let mut part = |fields, text: &str| {
+                query.parts.push(Part {
+                    fields,
+                    text: text.into(),
+                    is_wanted: !negated,
+                });
+            };
+            let mut find = |fields, column: &str, text: &str| {
+                if text.chars().any(has_no_word_breaks) {
+                    part(fields, text);
+                } else if let Some(term) = fts_term(text, token.quoted) {
+                    let list = if negated { &mut unwanted } else { &mut wanted };
+                    list.push(format!("{column}{term}"));
+                }
+            };
+            match (token.key.as_deref(), token.value.as_str()) {
+                (Some("from"), value) => part(FROM, value),
+                (Some("to"), value) => part(TO, value),
+                (Some("subject"), value) => find(SUBJECT, "subject : ", value),
+                (Some("in"), "anywhere") if !negated => query.place = Place::Anywhere,
+                (Some("in"), "anywhere") => return Err("'-in:anywhere' finds nothing".into()),
+                (Some("in"), value) if negated => query.outside.push(value.into()),
+                (Some("in"), value) => query.place = Place::Named(value.into()),
+                (Some("is"), "unread") => query.unread = Some(!negated),
+                (Some("is"), "read") => query.unread = Some(negated),
+                (Some("is"), "starred") => query.starred = Some(!negated),
+                (Some("is"), "new") => query.new_sender = Some(!negated),
+                (Some("is"), value) => {
+                    return Err(format!(
+                        "unknown 'is:{value}'; use unread, read, starred or new"
+                    ))
+                }
+                (Some("has"), "attachment" | "attachments") => {
+                    query.has_attachment = Some(!negated);
+                }
+                (Some("has"), value) => {
+                    return Err(format!("unknown 'has:{value}'; use has:attachment"))
+                }
+                (Some("after"), value) => query.after = Some(date(value)?),
+                (Some("before"), value) => query.before = Some(date(value)?),
+                (Some(key), value) => find(INDEXED, "", &format!("{key}:{value}")),
+                (None, value) => find(INDEXED, "", value),
+            }
+        }
+        if wanted.is_empty() && !unwanted.is_empty() {
+            return Err("add a word to search for; '-word' only removes results".into());
+        }
+        query.text = wanted.join(" AND ");
+        for term in unwanted {
+            query.text = format!("({}) NOT {term}", query.text);
+        }
+        Ok(query)
     }
 }
 
-/// Optional filters layered on top of the FTS5 MATCH. Every field
-/// defaults to `None` (no filter); construct with `..Default::default()`
-/// to keep call sites brief.
-#[derive(Default, Debug, Clone)]
-pub struct SearchFilters {
-    /// Limit results to a single account.
-    pub account_id: Option<AccountId>,
-    /// Limit results to a single folder.
-    pub folder_id: Option<FolderId>,
-    /// Limit results to a single thread.
-    pub thread_id: Option<ThreadId>,
-    /// Lower bound (inclusive) on the message date.
-    pub date_from: Option<DateTime<Utc>>,
-    /// Upper bound (inclusive) on the message date.
-    pub date_to: Option<DateTime<Utc>>,
-    /// Substring match against `messages.from_addr` (case-insensitive
-    /// via SQLite default `LIKE` semantics).
-    pub from_addr: Option<String>,
-    /// Substring match against `messages.to_addrs` JSON text.
-    pub to_addr: Option<String>,
-    /// `Some(true)` → only messages with at least one attachment;
-    /// `Some(false)` → only messages with no attachments.
-    pub has_attachments: Option<bool>,
-    /// `Some(true)` → only unread (no `\Seen` flag); `Some(false)` →
-    /// only read (has `\Seen`).
-    pub unread: Option<bool>,
+struct Token {
+    negated: bool,
+    key: Option<String>,
+    value: String,
+    quoted: bool,
 }
 
-/// Run a filtered FTS search. With an empty `SearchFilters` this is
-/// equivalent to [`search`].
+/// Split at spaces outside quotes. `key:` needs a word of letters before it.
+fn tokens(input: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut rest = input.trim_start();
+    while !rest.is_empty() {
+        let negated = rest.starts_with('-');
+        if negated {
+            rest = &rest[1..];
+        }
+        let mut key = None;
+        let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+        if let Some((name, _)) = word.split_once(':') {
+            if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                key = Some(name.to_ascii_lowercase());
+                rest = &rest[name.len() + 1..];
+            }
+        }
+        let (value, quoted, after) = match rest.strip_prefix('"') {
+            Some(inner) => match inner.split_once('"') {
+                Some((phrase, after)) => (phrase, true, after),
+                None => (inner, true, ""),
+            },
+            None => {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                (&rest[..end], false, &rest[end..])
+            }
+        };
+        rest = after.trim_start();
+        if !value.is_empty() {
+            tokens.push(Token {
+                negated,
+                key,
+                value: value.into(),
+                quoted,
+            });
+        }
+    }
+    tokens
+}
+
+/// A word also matches longer words that start with it; a phrase does not.
+/// Text without a letter or digit has no index entry.
+fn fts_term(text: &str, quoted: bool) -> Option<String> {
+    if !text.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let escaped = text.replace('"', "\"\"");
+    let ends_in_word = text.chars().next_back().is_some_and(char::is_alphanumeric);
+    let prefix = if quoted || !ends_in_word || text.chars().count() < 3 {
+        ""
+    } else {
+        "*"
+    };
+    Some(format!("\"{escaped}\"{prefix}"))
+}
+
+/// A day (`2026-01-31`), a time (RFC 3339), or an age (`7d`, `2w`, `3m`, `1y`).
+fn date(text: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(day) = text.parse::<NaiveDate>() {
+        let midnight = day.and_hms_opt(0, 0, 0).unwrap_or_default();
+        return Ok(chrono::Local
+            .from_local_datetime(&midnight)
+            .earliest()
+            .map_or_else(|| midnight.and_utc(), |time| time.with_timezone(&Utc)));
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Ok(time.with_timezone(&Utc));
+    }
+    let days = |factor: i64| {
+        let number: i64 = text.get(..text.len() - 1)?.parse().ok()?;
+        let age = chrono::Duration::try_days(number.checked_mul(factor)?)?;
+        Utc::now().checked_sub_signed(age)
+    };
+    let age = match text.as_bytes().last() {
+        Some(b'd') => days(1),
+        Some(b'w') => days(7),
+        Some(b'm') => days(30),
+        Some(b'y') => days(365),
+        _ => None,
+    };
+    age.ok_or_else(|| format!("'{text}' is not a date; use 2026-01-31 or an age such as 7d"))
+}
+
+/// Whether this is a letter of a language that has no spaces between words.
+/// The index takes a whole sentence of it as one word.
+fn has_no_word_breaks(letter: char) -> bool {
+    matches!(letter,
+        '\u{0E00}'..='\u{0EFF}' // Thai, Lao
+        | '\u{1000}'..='\u{109F}' // Burmese
+        | '\u{1780}'..='\u{17FF}' // Khmer
+        | '\u{3040}'..='\u{30FF}' // Japanese syllables
+        | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+    // Han
+}
+
+macro_rules! files {
+    () => {
+        "FROM attachments a WHERE a.message_id = m.id AND a.disposition = 'attachment')"
+    };
+}
+
+macro_rules! is_new_sender {
+    () => {
+        "EXISTS (SELECT 1 FROM senders s WHERE s.address = m.from_addr AND s.state = 'new')"
+    };
+}
+
+macro_rules! hit_cols {
+    () => {
+        concat!(
+            message_summary_cols!("m."),
+            ", f.name AS folder_name, (SELECT count(*) ",
+            files!(),
+            " AS attachment_count, ",
+            is_new_sender!(),
+            " AS is_new_sender"
+        )
+    };
+}
+
+/// List the messages of the newest conversations in a folder, or in the
+/// inboxes of all accounts, newest first. `limit` and `offset` count
+/// conversations. Of a very long one, only the newest 100 messages are here.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
-pub async fn search_filtered(
+pub async fn conversations(
     pool: &SqlitePool,
-    fts_query: &str,
-    filters: &SearchFilters,
+    folder: Option<FolderId>,
     limit: i64,
     offset: i64,
-) -> Result<Vec<MessageSummary>, DbError> {
-    let limit = limit.clamp(1, 500);
-    let offset = offset.max(0);
-
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT ");
-    qb.push(message_summary_cols!("m."));
-    qb.push(
-        " FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-         WHERE messages_fts MATCH ",
+) -> Result<Vec<SearchHit>, DbError> {
+    // The plus sign turns off the index of folders, which would read all mail
+    // of the folder instead of the mail of these conversations.
+    let q = concat!(
+        "WITH places AS ( \
+           SELECT id FROM folders WHERE id = ?1 OR (?1 IS NULL AND role = 'inbox')), \
+         page AS ( \
+           SELECT ifnull(thread_id, id) AS conversation, max(internal_date) AS newest \
+           FROM messages WHERE folder_id IN places \
+           GROUP BY conversation ORDER BY newest DESC, conversation LIMIT ?2 OFFSET ?3) \
+         SELECT * FROM (SELECT ",
+        hit_cols!(),
+        ", row_number() OVER ( \
+             PARTITION BY ifnull(m.thread_id, m.id) \
+             ORDER BY m.internal_date DESC, m.uid DESC) AS position \
+           FROM messages m JOIN folders f ON f.id = m.folder_id \
+           WHERE +m.folder_id IN places \
+           AND (m.thread_id IN (SELECT conversation FROM page) \
+             OR m.id IN (SELECT conversation FROM page))) \
+         WHERE position <= 100 ORDER BY internal_date DESC, uid DESC"
     );
-    qb.push_bind(fts_query.to_string());
-
-    if let Some(account_id) = filters.account_id {
-        qb.push(" AND m.account_id = ");
-        qb.push_bind(account_id);
-    }
-    if let Some(folder_id) = filters.folder_id {
-        qb.push(" AND m.folder_id = ");
-        qb.push_bind(folder_id);
-    }
-    if let Some(thread_id) = filters.thread_id {
-        qb.push(" AND m.thread_id = ");
-        qb.push_bind(thread_id);
-    }
-    if let Some(date_from) = filters.date_from {
-        qb.push(" AND m.internal_date >= ");
-        qb.push_bind(date_from);
-    }
-    if let Some(date_to) = filters.date_to {
-        qb.push(" AND m.internal_date <= ");
-        qb.push_bind(date_to);
-    }
-    if let Some(from_addr) = filters.from_addr.as_deref() {
-        qb.push(" AND m.from_addr LIKE ");
-        qb.push_bind(like_pattern(from_addr));
-        qb.push(" ESCAPE '\\'");
-    }
-    if let Some(to_addr) = filters.to_addr.as_deref() {
-        qb.push(" AND m.to_addrs LIKE ");
-        qb.push_bind(like_pattern(to_addr));
-        qb.push(" ESCAPE '\\'");
-    }
-    if let Some(has_attachments) = filters.has_attachments {
-        if has_attachments {
-            qb.push(" AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)");
-        } else {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)");
-        }
-    }
-    if let Some(unread) = filters.unread {
-        // `messages.flags` is a JSON array of IMAP flag strings. A
-        // message is "seen" iff `\Seen` appears in that array.
-        if unread {
-            qb.push(" AND NOT EXISTS (SELECT 1 FROM json_each(m.flags) WHERE json_each.value = ");
-        } else {
-            qb.push(" AND EXISTS (SELECT 1 FROM json_each(m.flags) WHERE json_each.value = ");
-        }
-        qb.push_bind(SEEN_FLAG);
-        qb.push(")");
-    }
-
-    qb.push(" ORDER BY rank LIMIT ");
-    qb.push_bind(limit);
-    qb.push(" OFFSET ");
-    qb.push_bind(offset);
-
-    Ok(qb
-        .build_query_as::<MessageSummary>()
+    Ok(sqlx::query_as(q)
+        .bind(folder)
+        .bind(limit.clamp(1, MAX_LIMIT))
+        .bind(offset.max(0))
         .fetch_all(pool)
         .await?)
 }
 
-/// Wrap a user-supplied substring as a SQL `LIKE` pattern, escaping the
-/// literal wildcards `%` and `_` (and the escape char `\` itself) so
-/// callers can't sneak them through via the API.
-fn like_pattern(needle: &str) -> String {
-    let mut out = String::with_capacity(needle.len() + 2);
-    out.push('%');
-    for ch in needle.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
+/// Run a query, newest first.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the query or row decode fails.
+pub async fn search(
+    pool: &SqlitePool,
+    query: &Query,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<SearchHit>, DbError> {
+    let mut sql: QueryBuilder<Sqlite> =
+        QueryBuilder::new(concat!("SELECT ", hit_cols!(), " FROM "));
+    if query.text.is_empty() {
+        sql.push("messages m JOIN folders f ON f.id = m.folder_id WHERE 1");
+    } else {
+        sql.push(
+            "messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
+             JOIN folders f ON f.id = m.folder_id WHERE messages_fts MATCH ",
+        );
+        sql.push_bind(&query.text);
     }
-    out.push('%');
-    out
+
+    match query.accounts.as_deref() {
+        None => {}
+        Some([account]) => {
+            sql.push(" AND m.account_id = ").push_bind(*account);
+        }
+        Some(accounts) => {
+            // The plus sign turns off the index of accounts. SQLite would have
+            // to read and sort all their mail, and the index of dates is ready.
+            sql.push(" AND +m.account_id IN (");
+            let mut ids = sql.separated(",");
+            for account in accounts {
+                ids.push_bind(*account);
+            }
+            sql.push(")");
+        }
+    }
+    match &query.place {
+        Place::Named(name) => {
+            sql.push(" AND ");
+            push_is_named(&mut sql, "f", name);
+        }
+        Place::Anywhere => {}
+        Place::Mail => {
+            sql.push(concat!(
+                " AND f.role NOT IN ('trash', 'spam') AND ",
+                is_best_copy!()
+            ));
+        }
+    }
+    for name in &query.outside {
+        sql.push(
+            " AND NOT EXISTS (SELECT 1 FROM messages o JOIN folders fo ON fo.id = o.folder_id \
+             WHERE o.account_id = m.account_id \
+             AND (o.id = m.id OR o.message_id_header = m.message_id_header) AND ",
+        );
+        push_is_named(&mut sql, "fo", name);
+        sql.push(")");
+    }
+    for part in &query.parts {
+        sql.push(if part.is_wanted {
+            " AND ("
+        } else {
+            " AND NOT ("
+        });
+        let mut choices = sql.separated(" OR ");
+        for field in part.fields {
+            choices.push("ifnull(");
+            choices.push_unseparated(field);
+            choices.push_unseparated(", '') LIKE ");
+            choices.push_bind_unseparated(contains(&part.text));
+            choices.push_unseparated(" ESCAPE '\\'");
+        }
+        sql.push(")");
+    }
+    if let Some(after) = query.after {
+        sql.push(" AND m.internal_date >= ").push_bind(after);
+    }
+    if let Some(before) = query.before {
+        sql.push(" AND m.internal_date < ").push_bind(before);
+    }
+    if let Some(wanted) = query.has_attachment {
+        sql.push(if wanted { " AND " } else { " AND NOT " });
+        sql.push(concat!("EXISTS (SELECT 1 ", files!()));
+    }
+    if let Some(unread) = query.unread {
+        sql.push(" AND instr(m.flags, '\\\\Seen\"') ");
+        sql.push(if unread { "= 0" } else { "> 0" });
+    }
+    if let Some(starred) = query.starred {
+        sql.push(" AND instr(m.flags, '\\\\Flagged\"') ");
+        sql.push(if starred { "> 0" } else { "= 0" });
+    }
+    if let Some(wanted) = query.new_sender {
+        sql.push(if wanted { " AND " } else { " AND NOT " });
+        sql.push(is_new_sender!());
+    }
+    sql.push(" ORDER BY m.internal_date DESC, m.uid DESC LIMIT ")
+        .push_bind(limit.clamp(1, MAX_LIMIT + 1));
+    sql.push(" OFFSET ").push_bind(offset.max(0));
+    Ok(sql.build_query_as().fetch_all(pool).await?)
+}
+
+/// Whether the folder has the role or the name that a person wrote.
+fn push_is_named(sql: &mut QueryBuilder<Sqlite>, table: &str, name: &str) {
+    let role = name.to_lowercase().parse::<FolderRole>().ok();
+    sql.push(format_args!("({table}.role IS ")).push_bind(role);
+    sql.push(format_args!(" OR {table}.name = "));
+    sql.push_bind(name.to_string()).push(" COLLATE NOCASE)");
+}
+
+/// Pattern for `LIKE` that takes `%` and `_` literally.
+fn contains(part: &str) -> String {
+    let escaped = part
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    async fn seed() -> (SqlitePool, AccountId, FolderId) {
-        let pool = crate::db::test_pool().await;
-        let acc = crate::db::accounts::create(
-            &pool,
-            &crate::db::accounts::NewAccount {
-                email: "u@x.com".into(),
-                display_name: None,
-                auth_kind: crate::models::AuthKind::Password,
-                imap_host: "i".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
-        )
-        .await
-        .unwrap();
-        let folder = crate::db::folders::create(
-            &pool,
-            &crate::db::folders::NewFolder {
-                account_id: acc.id,
-                name: "INBOX".into(),
-                delimiter: "/".into(),
-                role: crate::models::FolderRole::Inbox,
-                selectable: true,
-            },
-        )
-        .await
-        .unwrap();
-        (pool, acc.id, folder.id)
-    }
+    use crate::db::attachments::NewAttachment;
+    use crate::db::folders::test_folder;
+    use crate::db::messages::{self, test_message, NewMessage};
+    use crate::db::{test_account, test_pool};
+    use crate::models::{AddressList, AttachmentDisposition, MessageFlags};
 
-    fn msg(
-        account_id: AccountId,
-        folder_id: FolderId,
+    struct Mailbox {
+        pool: SqlitePool,
+        account: AccountId,
+        inbox: FolderId,
         uid: i64,
-        subject: &str,
-        body: &str,
-        from: &str,
-    ) -> crate::db::messages::NewMessage {
-        crate::db::messages::NewMessage {
-            account_id,
-            folder_id,
-            thread_id: None,
-            uid,
-            message_id_header: None,
-            in_reply_to: None,
-            references_header: None,
-            from_addr: from.into(),
-            to_addrs: crate::models::AddressList::default(),
-            cc_addrs: crate::models::AddressList::default(),
-            bcc_addrs: crate::models::AddressList::default(),
-            reply_to: None,
-            subject: Some(subject.into()),
-            snippet: Some(body.chars().take(80).collect()),
-            text_body: Some(body.into()),
-            html_body: None,
-            raw_size: 0,
-            flags: crate::models::MessageFlags::default(),
-            internal_date: Utc::now(),
-            sent_at: None,
+    }
+
+    impl Mailbox {
+        async fn new() -> Self {
+            let pool = test_pool().await;
+            let account = test_account(&pool).await;
+            let inbox = test_folder(&pool, account, "INBOX", FolderRole::Inbox).await;
+            Self {
+                pool,
+                account,
+                inbox,
+                uid: 0,
+            }
+        }
+
+        async fn add(&mut self, subject: &str, change: impl FnOnce(&mut NewMessage)) {
+            self.uid += 1;
+            let mut message = test_message(self.account, self.inbox, self.uid);
+            message.subject = Some(subject.into());
+            change(&mut message);
+            messages::create(&self.pool, &message).await.unwrap();
+        }
+
+        async fn find(&self, text: &str) -> Vec<String> {
+            let query = Query::parse(text).unwrap();
+            let hits = search(&self.pool, &query, 50, 0).await.unwrap();
+            let mut subjects: Vec<String> = hits
+                .into_iter()
+                .filter_map(|hit| hit.message.subject)
+                .collect();
+            subjects.sort();
+            subjects
         }
     }
 
     #[tokio::test]
-    async fn test_quote_term_escapes_quotes() {
-        // hi "there"  →  "hi ""there"""
-        assert_eq!(quote_term(r#"hi "there""#), "\"hi \"\"there\"\"\"");
-        assert_eq!(quote_term("plain"), "\"plain\"");
-        // Embedded quote round-trip.
-        let q = quote_term(r#"a"b"#);
-        assert!(q.starts_with('"') && q.ends_with('"'));
-        assert!(q.contains(r#"a""b"#));
+    async fn test_search_words_match_in_any_order_and_by_prefix() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox.add("Invoice for March", |_| {}).await;
+        mailbox.add("March holidays", |_| {}).await;
+        assert_eq!(mailbox.find("march invo").await, ["Invoice for March"]);
+        assert_eq!(mailbox.find("march").await.len(), 2);
+        assert_eq!(mailbox.find("march -invoice").await, ["March holidays"]);
+        assert_eq!(mailbox.find("\"invoice for\"").await, ["Invoice for March"]);
+        assert!(mailbox.find("\"for invoice\"").await.is_empty());
+        assert_eq!(mailbox.find("").await.len(), 2);
     }
 
-    #[test]
-    fn test_quote_term_wraps_unicode_term_as_phrase() {
-        // Non-ASCII characters pass through unchanged inside the phrase
-        // quotes; only the surrounding double-quotes are added.
-        let q = quote_term("café déjà–vu 日本語");
-        assert_eq!(q, "\"café déjà–vu 日本語\"");
-        assert!(q.starts_with('"') && q.ends_with('"'));
-    }
-
-    #[test]
-    fn test_quote_term_doubles_embedded_double_quotes() {
-        // Every embedded `"` is doubled so it can't terminate the phrase
-        // early; the result is balanced.
-        assert_eq!(quote_term(r#"say "hi""#), "\"say \"\"hi\"\"\"");
-        let q = quote_term(r#""""#);
-        // Two input quotes → each doubled (4) plus the two wrappers = 6.
-        assert_eq!(q, "\"\"\"\"\"\"");
-        assert_eq!(q.matches('"').count(), 6);
-    }
-
-    #[test]
-    fn test_quote_term_neutralizes_fts5_operators_as_literal_phrase() {
-        // FTS5 operators / special tokens must be treated as literal text,
-        // not as query syntax: they survive verbatim inside the phrase
-        // quotes, with no escaping beyond the phrase wrapping.
-        for op in ["*", ":", "NEAR", "^", "OR", "a* OR b:c NEAR/3 ^d"] {
-            let q = quote_term(op);
-            assert_eq!(q, format!("\"{op}\""), "operator {op:?} must round-trip");
-            assert!(q.starts_with('"') && q.ends_with('"'));
-            // No stray quote was introduced (operators contain none here).
-            assert_eq!(q.matches('"').count(), 2);
+    #[tokio::test]
+    async fn test_search_takes_punctuation_literally() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox
+            .add("Re: a-b (c) \"d\"", |m| {
+                m.from_addr = "x_y@example.com".into()
+            })
+            .await;
+        for text in [
+            "a-b",
+            "(c)",
+            "c AND",
+            "NEAR(",
+            "x_y@example.com",
+            "re: a",
+            "***",
+        ] {
+            let query = Query::parse(text).unwrap();
+            search(&mailbox.pool, &query, 5, 0).await.unwrap();
         }
+        assert_eq!(mailbox.find("from:x_y").await.len(), 1);
+        assert!(mailbox.find("from:x%y").await.is_empty());
+        assert_eq!(mailbox.find("subject:a-b").await.len(), 1);
+        assert_eq!(mailbox.find("subject:\"a b\"").await.len(), 1);
     }
 
     #[tokio::test]
-    async fn test_search_finds_subject() {
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(
-            &pool,
-            &msg(
-                a,
-                f,
-                1,
-                "Quarterly invoice for ACME",
-                "details inside",
-                "alice@acme.com",
-            ),
-        )
-        .await
-        .unwrap();
-        crate::db::messages::create(&pool, &msg(a, f, 2, "Lunch?", "are you free", "bob@x.com"))
-            .await
-            .unwrap();
-
-        let hits = search(&pool, &quote_term("invoice"), 50, 0).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 1);
+    async fn test_search_from_finds_names_and_addresses() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox.add("one", |_| {}).await;
+        mailbox
+            .add("two", |m| {
+                m.from_addr = "carol@example.com".into();
+                m.from_name = None;
+                m.cc_addrs = AddressList::from(["dave@example.com"]);
+            })
+            .await;
+        assert_eq!(mailbox.find("from:smith").await, ["one"]);
+        assert_eq!(mailbox.find("from:\"alice smith\"").await, ["one"]);
+        assert_eq!(mailbox.find("from:carol@").await, ["two"]);
+        assert_eq!(mailbox.find("to:dave").await, ["two"]);
+        assert_eq!(mailbox.find("smith").await, ["one"]);
+        assert_eq!(mailbox.find("-from:smith").await, ["two"]);
+        assert_eq!(mailbox.find("-from:carol").await, ["one"]);
+        assert_eq!(mailbox.find("-to:dave").await, ["one"]);
     }
 
     #[tokio::test]
-    async fn test_search_summary_excludes_bodies_and_maps_fields() {
-        let (pool, a, f) = seed().await;
-        let message = crate::db::messages::create(
-            &pool,
-            &msg(
-                a,
-                f,
-                1,
-                "Quarterly invoice",
-                "confidential body",
-                "alice@acme.com",
-            ),
-        )
-        .await
-        .unwrap();
-
-        let hits = search(&pool, &quote_term("invoice"), 50, 0).await.unwrap();
-
-        assert!(!SEARCH_ALL_QUERY.contains("text_body"));
-        assert!(!SEARCH_ALL_QUERY.contains("html_body"));
-        assert!(!SEARCH_BY_ACCOUNT_QUERY.contains("text_body"));
-        assert!(!SEARCH_BY_ACCOUNT_QUERY.contains("html_body"));
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, message.id);
-        assert_eq!(hits[0].account_id, a);
-        assert_eq!(hits[0].folder_id, f);
-        assert_eq!(hits[0].uid, 1);
-        assert_eq!(hits[0].from_addr, "alice@acme.com");
-        assert_eq!(hits[0].subject.as_deref(), Some("Quarterly invoice"));
-        assert_eq!(hits[0].snippet.as_deref(), Some("confidential body"));
-        assert_eq!(hits[0].created_at, message.created_at);
+    async fn test_search_finds_words_of_languages_without_spaces() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox.add("明日の会議について", |_| {}).await;
+        mailbox
+            .add("lunch", |m| m.text_body = Some("今日の会議室".into()))
+            .await;
+        mailbox.add("empty", |m| m.text_body = None).await;
+        assert_eq!(mailbox.find("会議").await.len(), 2);
+        assert_eq!(mailbox.find("会議 lunch").await, ["lunch"]);
+        assert_eq!(mailbox.find("subject:会議").await, ["明日の会議について"]);
+        assert_eq!(mailbox.find("-会議").await, ["empty"]);
+        assert!(mailbox.find("\"会議 室\"").await.is_empty());
     }
 
     #[tokio::test]
-    async fn test_search_finds_body() {
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(
-            &pool,
-            &msg(a, f, 1, "Doc", "the launch is on Friday morning", "x@x.com"),
-        )
-        .await
-        .unwrap();
-        let hits = search(&pool, &quote_term("Friday"), 50, 0).await.unwrap();
-        assert_eq!(hits.len(), 1);
+    async fn test_search_filters_flags_and_dates() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox
+            .add("old read", |m| {
+                m.flags = MessageFlags::from(["\\Seen"]);
+                m.internal_date = "2020-05-05T12:00:00Z".parse().unwrap();
+            })
+            .await;
+        mailbox
+            .add("new star", |m| m.flags = MessageFlags::from(["\\Flagged"]))
+            .await;
+        assert_eq!(mailbox.find("is:unread").await, ["new star"]);
+        assert_eq!(mailbox.find("is:read").await, ["old read"]);
+        assert_eq!(mailbox.find("is:starred").await, ["new star"]);
+        assert_eq!(mailbox.find("-is:starred").await, ["old read"]);
+        assert_eq!(mailbox.find("before:2021-01-01").await, ["old read"]);
+        assert_eq!(mailbox.find("after:7d").await, ["new star"]);
+        assert!(mailbox.find("has:attachment").await.is_empty());
+        assert_eq!(mailbox.find("-has:attachment").await.len(), 2);
     }
 
     #[tokio::test]
-    async fn test_search_returns_empty_for_no_match() {
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(&pool, &msg(a, f, 1, "Hi", "hello", "x@x.com"))
-            .await
-            .unwrap();
-        let hits = search(&pool, &quote_term("nonexistent"), 50, 0)
-            .await
-            .unwrap();
-        assert!(hits.is_empty());
-    }
+    async fn test_search_lists_a_message_in_two_folders_once_and_skips_trash() {
+        let mut mailbox = Mailbox::new().await;
+        let all = test_folder(&mailbox.pool, mailbox.account, "All", FolderRole::All).await;
+        let trash = test_folder(&mailbox.pool, mailbox.account, "Bin", FolderRole::Trash).await;
+        let same = Some("same@example.com".to_string());
+        mailbox
+            .add("twice", |m| {
+                m.message_id_header = same.clone();
+                m.folder_id = all;
+            })
+            .await;
+        mailbox
+            .add("twice", |m| m.message_id_header = same.clone())
+            .await;
+        mailbox.add("deleted", |m| m.folder_id = trash).await;
+        for folder in [trash, all] {
+            let stale = Some("stale@example.com".to_string());
+            mailbox
+                .add("stale", |m| {
+                    m.message_id_header = stale;
+                    m.folder_id = folder;
+                })
+                .await;
+        }
 
-    #[tokio::test]
-    async fn test_search_updates_after_message_update() {
-        let (pool, a, f) = seed().await;
-        let m =
-            crate::db::messages::create(&pool, &msg(a, f, 1, "Old subject", "old body", "x@x.com"))
-                .await
-                .unwrap();
-        // Re-index by updating flags (triggers AFTER UPDATE → reindex).
-        crate::db::messages::set_flags(
-            &pool,
-            m.id,
-            &crate::models::MessageFlags::from(vec!["\\Flagged"]),
-        )
-        .await
-        .unwrap();
-        let hits = search(&pool, &quote_term("Old"), 50, 0).await.unwrap();
-        assert_eq!(hits.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_search_drops_after_message_delete() {
-        let (pool, a, f) = seed().await;
-        let m = crate::db::messages::create(&pool, &msg(a, f, 1, "deleteable", "body", "x@x.com"))
-            .await
-            .unwrap();
-        assert_eq!(
-            search(&pool, &quote_term("deleteable"), 50, 0)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        crate::db::messages::delete(&pool, m.id).await.unwrap();
-        assert!(search(&pool, &quote_term("deleteable"), 50, 0)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_search_scoped_filters_by_account() {
-        let (pool, a, f) = seed().await;
-        // Second account in the same DB.
-        let other = crate::db::accounts::create(
-            &pool,
-            &crate::db::accounts::NewAccount {
-                email: "other@x.com".into(),
-                display_name: None,
-                auth_kind: crate::models::AuthKind::Password,
-                imap_host: "i".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
-        )
-        .await
-        .unwrap();
-        let other_folder = crate::db::folders::create(
-            &pool,
-            &crate::db::folders::NewFolder {
-                account_id: other.id,
-                name: "INBOX".into(),
-                delimiter: "/".into(),
-                role: crate::models::FolderRole::Inbox,
-                selectable: true,
-            },
-        )
-        .await
-        .unwrap();
-
-        crate::db::messages::create(&pool, &msg(a, f, 1, "shared topic", "alpha", "u@x.com"))
-            .await
-            .unwrap();
-        crate::db::messages::create(
-            &pool,
-            &msg(
-                other.id,
-                other_folder.id,
-                1,
-                "shared topic",
-                "beta",
-                "v@x.com",
-            ),
-        )
-        .await
-        .unwrap();
-
-        let all = search_scoped(&pool, &quote_term("shared"), None, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(all.len(), 2);
-        let only_a = search_scoped(&pool, &quote_term("shared"), Some(a), 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(only_a.len(), 1);
-        assert_eq!(only_a[0].account_id, a);
-    }
-
-    #[tokio::test]
-    async fn test_const_search_queries_run_against_empty_index() {
-        // Smoke-test both hoisted const queries against an empty FTS
-        // index. Catches column-list typos at runtime.
-        let (pool, a, _f) = seed().await;
-        assert!(search(&pool, &quote_term("anything"), 50, 0)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(
-            search_scoped(&pool, &quote_term("anything"), Some(a), 50, 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn test_search_cols_const_lists_every_column_aliased() {
-        // Snapshot of the aliased column list. Update intentionally.
-        let cols: Vec<&str> = SEARCH_COLS.split(',').map(|s| s.trim()).collect();
-        assert_eq!(
-            cols,
-            vec![
-                "m.id",
-                "m.account_id",
-                "m.folder_id",
-                "m.thread_id",
-                "m.uid",
-                "m.message_id_header",
-                "m.in_reply_to",
-                "m.references_header",
-                "m.from_addr",
-                "m.to_addrs",
-                "m.cc_addrs",
-                "m.bcc_addrs",
-                "m.reply_to",
-                "m.subject",
-                "m.snippet",
-                "m.raw_size",
-                "m.flags",
-                "m.internal_date",
-                "m.sent_at",
-                "m.created_at",
-            ]
-        );
-        assert!(!cols.contains(&"m.text_body"));
-        assert!(!cols.contains(&"m.html_body"));
-    }
-
-    #[tokio::test]
-    async fn test_search_finds_special_chars_in_quoted_phrase() {
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(
-            &pool,
-            &msg(
-                a,
-                f,
-                1,
-                "Hi from alice@example.com",
-                "body",
-                "alice@example.com",
-            ),
-        )
-        .await
-        .unwrap();
-        // FTS5 tokenizer splits on @, but quoted phrase still matches.
-        let hits = search(&pool, &quote_term("alice@example.com"), 50, 0)
+        let hits = search(&mailbox.pool, &Query::default(), 10, 0)
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);
-    }
-
-    // ---- search_filtered ---------------------------------------------------
-
-    #[tokio::test]
-    async fn test_search_filtered_with_no_filters_matches_search_scoped() {
-        // Backward-compat regression: empty filters must produce the same
-        // hits as the legacy `search_scoped(account_id=Some(_))` path.
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(&pool, &msg(a, f, 1, "regress", "alpha", "x@x.com"))
-            .await
-            .unwrap();
-        crate::db::messages::create(&pool, &msg(a, f, 2, "regress", "beta", "y@x.com"))
-            .await
-            .unwrap();
-        let scoped = search_scoped(&pool, &quote_term("regress"), Some(a), 50, 0)
-            .await
-            .unwrap();
-        let filters = SearchFilters {
-            account_id: Some(a),
-            ..Default::default()
-        };
-        let filtered = search_filtered(&pool, &quote_term("regress"), &filters, 50, 0)
-            .await
-            .unwrap();
-        let scoped_ids: Vec<_> = scoped.iter().map(|m| m.id).collect();
-        let filtered_ids: Vec<_> = filtered.iter().map(|m| m.id).collect();
-        assert_eq!(scoped_ids, filtered_ids);
+        assert_eq!(hits[0].folder_name, "INBOX");
+        assert_eq!(mailbox.find("in:Trash").await, ["deleted", "stale"]);
+        assert_eq!(mailbox.find("in:bin").await, ["deleted", "stale"]);
+        assert_eq!(mailbox.find("in:anywhere").await.len(), 5);
+        assert!(mailbox.find("in:nowhere").await.is_empty());
+        assert!(mailbox.find("-in:all").await.is_empty());
+        assert_eq!(mailbox.find("-in:bin").await, ["twice"]);
+        assert_eq!(mailbox.find("in:anywhere -in:all").await, ["deleted"]);
     }
 
     #[tokio::test]
-    async fn test_search_filtered_by_folder_id_returns_only_that_folder() {
-        let (pool, a, f) = seed().await;
-        let other_folder = crate::db::folders::create(
-            &pool,
-            &crate::db::folders::NewFolder {
-                account_id: a,
-                name: "Archive".into(),
-                delimiter: "/".into(),
-                role: crate::models::FolderRole::Archive,
-                selectable: true,
-            },
-        )
-        .await
-        .unwrap();
-        crate::db::messages::create(&pool, &msg(a, f, 1, "shared", "in inbox", "x@x.com"))
-            .await
-            .unwrap();
-        crate::db::messages::create(
-            &pool,
-            &msg(a, other_folder.id, 1, "shared", "in archive", "y@x.com"),
-        )
-        .await
-        .unwrap();
-
-        let filters = SearchFilters {
-            folder_id: Some(other_folder.id),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("shared"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].folder_id, other_folder.id);
+    async fn test_search_lists_two_messages_of_one_folder_with_the_same_message_id() {
+        let mut mailbox = Mailbox::new().await;
+        for subject in ["scan 1", "scan 2"] {
+            mailbox
+                .add(subject, |m| m.message_id_header = Some("scan@x".into()))
+                .await;
+        }
+        assert_eq!(mailbox.find("").await, ["scan 1", "scan 2"]);
     }
 
     #[tokio::test]
-    async fn test_search_filtered_by_thread_id_returns_only_that_thread() {
-        let (pool, a, f) = seed().await;
-        let thread_a = crate::db::threads::create(&pool, a, None, None)
-            .await
-            .unwrap();
-        let thread_b = crate::db::threads::create(&pool, a, None, None)
-            .await
-            .unwrap();
-        let mut m_a = msg(a, f, 1, "needle", "in A", "x@x.com");
-        m_a.thread_id = Some(thread_a.id);
-        let mut m_b = msg(a, f, 2, "needle", "in B", "y@x.com");
-        m_b.thread_id = Some(thread_b.id);
-        crate::db::messages::create(&pool, &m_a).await.unwrap();
-        crate::db::messages::create(&pool, &m_b).await.unwrap();
-
-        let filters = SearchFilters {
-            thread_id: Some(thread_a.id),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("needle"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].thread_id, Some(thread_a.id));
-    }
-
-    #[tokio::test]
-    async fn test_search_filtered_by_date_range_returns_only_messages_in_range() {
-        let (pool, a, f) = seed().await;
-        let now = Utc::now();
-        let mut old = msg(a, f, 1, "report", "old", "x@x.com");
-        old.internal_date = now - chrono::Duration::days(10);
-        let mut mid = msg(a, f, 2, "report", "mid", "y@x.com");
-        mid.internal_date = now - chrono::Duration::days(5);
-        let mut fresh = msg(a, f, 3, "report", "fresh", "z@x.com");
-        fresh.internal_date = now;
-        crate::db::messages::create(&pool, &old).await.unwrap();
-        crate::db::messages::create(&pool, &mid).await.unwrap();
-        crate::db::messages::create(&pool, &fresh).await.unwrap();
-
-        let filters = SearchFilters {
-            date_from: Some(now - chrono::Duration::days(7)),
-            date_to: Some(now - chrono::Duration::days(1)),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("report"), &filters, 50, 0)
-            .await
-            .unwrap();
-        let uids: Vec<_> = hits.iter().map(|m| m.uid).collect();
-        assert_eq!(uids, vec![2]);
-    }
-
-    #[tokio::test]
-    async fn test_search_filtered_by_from_addr_substring_returns_matching_senders() {
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(&pool, &msg(a, f, 1, "ping", "body", "alice@acme.com"))
-            .await
-            .unwrap();
-        crate::db::messages::create(&pool, &msg(a, f, 2, "ping", "body", "bob@other.com"))
-            .await
-            .unwrap();
-        crate::db::messages::create(&pool, &msg(a, f, 3, "ping", "body", "carol@acme.com"))
-            .await
-            .unwrap();
-
-        let filters = SearchFilters {
-            from_addr: Some("acme".into()),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("ping"), &filters, 50, 0)
-            .await
-            .unwrap();
-        let mut uids: Vec<_> = hits.iter().map(|m| m.uid).collect();
-        uids.sort();
-        assert_eq!(uids, vec![1, 3]);
-    }
-
-    #[tokio::test]
-    async fn test_search_filtered_by_from_addr_escapes_like_wildcards() {
-        // A user-supplied `%` must NOT act as a wildcard.
-        let (pool, a, f) = seed().await;
-        crate::db::messages::create(&pool, &msg(a, f, 1, "ping", "body", "alice@acme.com"))
-            .await
-            .unwrap();
-        let filters = SearchFilters {
-            from_addr: Some("%acme%".into()),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("ping"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert!(hits.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_search_filtered_by_unread_returns_only_unread() {
-        let (pool, a, f) = seed().await;
-        let read =
-            crate::db::messages::create(&pool, &msg(a, f, 1, "tag", "already read", "x@x.com"))
-                .await
-                .unwrap();
-        crate::db::messages::set_flags(
-            &pool,
-            read.id,
-            &crate::models::MessageFlags::from(vec!["\\Seen"]),
-        )
-        .await
-        .unwrap();
-        let _unread = crate::db::messages::create(&pool, &msg(a, f, 2, "tag", "fresh", "y@x.com"))
-            .await
-            .unwrap();
-
-        let filters = SearchFilters {
-            unread: Some(true),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("tag"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 2);
-
-        let filters = SearchFilters {
-            unread: Some(false),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("tag"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 1);
-    }
-
-    #[tokio::test]
-    async fn test_search_filtered_by_has_attachments_true_returns_only_with_attachments() {
-        let (pool, a, f) = seed().await;
-        let with = crate::db::messages::create(
-            &pool,
-            &msg(a, f, 1, "report", "with attachment", "x@x.com"),
-        )
-        .await
-        .unwrap();
-        let _without =
-            crate::db::messages::create(&pool, &msg(a, f, 2, "report", "no attachment", "y@x.com"))
-                .await
-                .unwrap();
-        crate::db::attachments::create(
-            &pool,
-            &crate::db::attachments::NewAttachment {
-                message_id: with.id,
-                filename: "doc.pdf".into(),
-                content_type: "application/pdf".into(),
+    async fn test_search_has_attachment_ignores_pictures_in_the_text() {
+        let mut mailbox = Mailbox::new().await;
+        for (subject, disposition) in [
+            ("picture", AttachmentDisposition::Inline),
+            ("file", AttachmentDisposition::Attachment),
+        ] {
+            mailbox.add(subject, |_| {}).await;
+            let messages = messages::ids_of_account(&mailbox.pool, mailbox.account);
+            let file = NewAttachment {
+                message_id: *messages.await.unwrap().last().unwrap(),
+                filename: "f".into(),
+                content_type: "image/png".into(),
                 content_id: None,
-                size_bytes: 42,
-                disposition: crate::models::AttachmentDisposition::Attachment,
-                storage_path: "/tmp/doc.pdf".into(),
-            },
-        )
-        .await
-        .unwrap();
-
-        let filters = SearchFilters {
-            has_attachments: Some(true),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("report"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 1);
-
-        let filters = SearchFilters {
-            has_attachments: Some(false),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("report"), &filters, 50, 0)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 2);
+                size_bytes: 1,
+                disposition,
+                storage_path: "f".into(),
+            };
+            crate::db::attachments::create(&mailbox.pool, &file)
+                .await
+                .unwrap();
+        }
+        assert_eq!(mailbox.find("has:attachment").await, ["file"]);
+        assert_eq!(mailbox.find("-has:attachment").await, ["picture"]);
     }
 
     #[tokio::test]
-    async fn test_search_filtered_by_to_addr_substring_returns_matching_recipients() {
-        let (pool, a, f) = seed().await;
-        let mut to_acme = msg(a, f, 1, "memo", "body", "x@x.com");
-        to_acme.to_addrs = crate::models::AddressList::from(vec!["bob@acme.com"]);
-        let mut to_other = msg(a, f, 2, "memo", "body", "x@x.com");
-        to_other.to_addrs = crate::models::AddressList::from(vec!["bob@other.com"]);
-        crate::db::messages::create(&pool, &to_acme).await.unwrap();
-        crate::db::messages::create(&pool, &to_other).await.unwrap();
+    async fn test_search_lists_the_same_second_in_arrival_order_and_pages() {
+        let mut mailbox = Mailbox::new().await;
+        let now = Utc::now();
+        for (subject, age) in [("first", 0), ("second", 0), ("old", 5)] {
+            let date = now - chrono::Duration::seconds(age);
+            mailbox.add(subject, |m| m.internal_date = date).await;
+        }
+        let query = Query::default();
+        let page = |limit, offset| search(&mailbox.pool, &query, limit, offset);
+        let uids =
+            |hits: Vec<SearchHit>| hits.iter().map(|hit| hit.message.uid).collect::<Vec<_>>();
+        assert_eq!(uids(page(10, 0).await.unwrap()), [2, 1, 3]);
+        assert_eq!(uids(page(1, 1).await.unwrap()), [1]);
+        assert_eq!(uids(page(-1, -1).await.unwrap()), [2]);
+    }
 
-        let filters = SearchFilters {
-            to_addr: Some("acme".into()),
-            ..Default::default()
-        };
-        let hits = search_filtered(&pool, &quote_term("memo"), &filters, 50, 0)
+    #[tokio::test]
+    async fn test_conversations_come_complete_and_are_counted_as_one() {
+        let mut mailbox = Mailbox::new().await;
+        let (pool, account) = (mailbox.pool.clone(), mailbox.account);
+        let thread = crate::db::threads::create(&pool, account, None)
             .await
             .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].uid, 1);
+        let archive = test_folder(&pool, account, "Archive", FolderRole::Archive).await;
+        let time = |day: &str| format!("2026-01-{day}T00:00:00Z").parse().unwrap();
+        for (subject, day, is_in_thread) in [
+            ("first", "01", true),
+            ("other", "02", false),
+            ("newest", "03", false),
+            ("answer", "04", true),
+        ] {
+            let change = |m: &mut NewMessage| {
+                m.internal_date = time(day);
+                m.thread_id = is_in_thread.then_some(thread);
+            };
+            mailbox.add(subject, change).await;
+        }
+        let in_archive = |m: &mut NewMessage| {
+            m.folder_id = archive;
+            m.thread_id = Some(thread);
+        };
+        mailbox.add("archived", in_archive).await;
+
+        let list = async |folder, limit, offset| {
+            let hits = conversations(&pool, folder, limit, offset).await.unwrap();
+            hits.into_iter()
+                .filter_map(|hit| hit.message.subject)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list(None, 1, 0).await, ["answer", "first"]);
+        assert_eq!(list(None, 2, 1).await, ["newest", "other"]);
+        assert!(list(None, 2, 3).await.is_empty());
+        assert_eq!(list(Some(archive), 9, 0).await, ["archived"]);
+        assert!(list(Some(FolderId::new()), 9, 0).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_search_is_new_finds_senders_without_a_decision() {
+        use crate::db::senders;
+        use crate::models::SenderState;
+        let mut mailbox = Mailbox::new().await;
+        for (subject, from, state) in [
+            ("a", "new@example.com", SenderState::New),
+            ("b", "known@example.com", SenderState::Accepted),
+        ] {
+            mailbox.add(subject, |m| m.from_addr = from.into()).await;
+            senders::note(&mailbox.pool, from, None, state)
+                .await
+                .unwrap();
+        }
+        assert_eq!(mailbox.find("is:new").await, ["a"]);
+        let all = search(&mailbox.pool, &Query::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(all.iter().filter(|hit| hit.is_new_sender).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_search_is_limited_to_the_accounts_of_the_query() {
+        let mut mailbox = Mailbox::new().await;
+        mailbox.add("mine", |_| {}).await;
+        let other = test_account(&mailbox.pool).await;
+        for (accounts, count) in [
+            (None, 1),
+            (Some(vec![mailbox.account]), 1),
+            (Some(vec![other]), 0),
+            (Some(vec![]), 0),
+        ] {
+            let query = Query {
+                accounts,
+                ..Query::default()
+            };
+            let hits = search(&mailbox.pool, &query, 10, 0).await.unwrap();
+            assert_eq!(hits.len(), count);
+        }
     }
 
     #[test]
-    fn test_like_pattern_escapes_special_chars() {
-        assert_eq!(like_pattern("plain"), "%plain%");
-        assert_eq!(like_pattern("50%"), "%50\\%%");
-        assert_eq!(like_pattern("a_b"), "%a\\_b%");
-        assert_eq!(like_pattern("c\\d"), "%c\\\\d%");
+    fn test_parse_refuses_values_that_mean_nothing() {
+        for text in [
+            "is:big",
+            "has:cake",
+            "after:soon",
+            "before:",
+            "after:9é",
+            "-spam",
+            "-in:anywhere",
+        ] {
+            let parsed = Query::parse(text);
+            if text == "before:" {
+                assert_eq!(parsed, Ok(Query::default()));
+            } else {
+                assert!(parsed.is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_unclosed_quote_takes_the_rest() {
+        assert_eq!(
+            Query::parse("\"two words").unwrap(),
+            Query::parse("\"two words\"").unwrap()
+        );
     }
 }

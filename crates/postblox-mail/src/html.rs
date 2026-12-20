@@ -4,6 +4,9 @@
 //! attribute). A person never sees it, but a program that reads the
 //! converted text does, so hidden text is a way to give orders to an agent.
 //! [`to_text`] removes hidden elements before it converts.
+//!
+//! Tags are read as a browser reads them, because a difference would be a
+//! place to hide text. Style sheets, colors and positions are not checked.
 
 use std::borrow::Cow;
 
@@ -12,34 +15,42 @@ const VOID_TAGS: &[&str] = &[
     "wbr",
 ];
 
+/// Elements that contain only text, whatever it looks like.
+const TEXT_TAGS: &[&str] = &[
+    "iframe", "noembed", "noframes", "script", "style", "textarea", "title", "xmp",
+];
+
 /// Convert HTML to plain text without the elements that the sender hid.
 pub fn to_text(html: &str) -> String {
     mail_parser::html_to_text(&remove_hidden(html))
 }
 
+/// A tag, or a comment, which has no name.
 struct Tag<'a> {
     name: &'a str,
-    attributes: &'a str,
     is_close: bool,
-    is_self_closed: bool,
+    is_hidden: bool,
+    start: usize,
     end: usize,
+}
+
+impl Tag<'_> {
+    fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
 }
 
 fn remove_hidden(html: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut copied_to = 0;
     let mut at = 0;
-    while let Some(start) = html[at..].find('<').map(|i| at + i) {
-        let Some(tag) = read_tag(html, start) else {
-            at = start + 1;
-            continue;
-        };
+    while let Some(tag) = next_tag(html, at) {
         at = tag.end;
-        if tag.is_close || !is_hidden(tag.attributes) {
+        if !tag.is_hidden {
             continue;
         }
-        out.push_str(&html[copied_to..start]);
-        if !tag.is_self_closed && !is_void(tag.name) {
+        out.push_str(&html[copied_to..tag.start]);
+        if !VOID_TAGS.iter().any(|void| tag.is(void)) {
             at = element_end(html, &tag);
         }
         copied_to = at;
@@ -56,16 +67,11 @@ fn remove_hidden(html: &str) -> Cow<'_, str> {
 fn element_end(html: &str, open: &Tag<'_>) -> usize {
     let mut depth = 1;
     let mut at = open.end;
-    while let Some(start) = html[at..].find('<').map(|i| at + i) {
-        let Some(tag) = read_tag(html, start) else {
-            at = start + 1;
-            continue;
-        };
+    while let Some(tag) = next_tag(html, at) {
         at = tag.end;
-        if !tag.name.eq_ignore_ascii_case(open.name) || tag.is_self_closed {
-            continue;
+        if tag.is(open.name) {
+            depth = if tag.is_close { depth - 1 } else { depth + 1 };
         }
-        depth = if tag.is_close { depth - 1 } else { depth + 1 };
         if depth == 0 {
             return at;
         }
@@ -73,103 +79,125 @@ fn element_end(html: &str, open: &Tag<'_>) -> usize {
     html.len()
 }
 
-fn read_tag(html: &str, start: usize) -> Option<Tag<'_>> {
-    let rest = &html[start + 1..];
-    if rest.starts_with("!--") {
-        let end = rest.find("-->").map_or(html.len(), |i| start + 1 + i + 3);
+/// The next tag at or after `at`. What never ends goes to the end of the
+/// text, so every byte is read once.
+fn next_tag(html: &str, mut at: usize) -> Option<Tag<'_>> {
+    loop {
+        let start = at + html[at..].find('<')?;
+        let rest = &html[start + 1..];
+        let is_close = rest.starts_with('/');
+        let name = &rest[usize::from(is_close)..];
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let end = if rest.starts_with("!--") {
+                start + 1 + comment_length(rest)
+            } else if is_close || rest.starts_with(['!', '?']) {
+                html[start..]
+                    .find('>')
+                    .map_or(html.len(), |i| start + i + 1)
+            } else {
+                at = start + 1;
+                continue;
+            };
+            return Some(Tag {
+                name: "",
+                is_close: true,
+                is_hidden: false,
+                start,
+                end,
+            });
+        }
+
+        let length = name
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+            .unwrap_or(name.len());
+        let name = &name[..length];
+        let (is_hidden, mut end) =
+            read_attributes(html, start + 1 + usize::from(is_close) + length);
+        if !is_close && TEXT_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
+            end = text_end(html, end, name);
+        }
         return Some(Tag {
-            name: "",
-            attributes: "",
-            is_close: true,
-            is_self_closed: true,
+            name,
+            is_close,
+            is_hidden: is_hidden && !is_close,
+            start,
             end,
         });
     }
-    let is_close = rest.starts_with('/');
-    let name_start = start + 1 + usize::from(is_close);
-    let name_len = html[name_start..]
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != ':')
-        .unwrap_or(html.len() - name_start);
-    if name_len == 0 {
-        return None;
-    }
-    let attributes_start = name_start + name_len;
-    let close = tag_close(&html.as_bytes()[attributes_start..])? + attributes_start;
-    let attributes = &html[attributes_start..close];
-    Some(Tag {
-        name: &html[name_start..attributes_start],
-        attributes,
-        is_close,
-        is_self_closed: attributes.ends_with('/'),
-        end: close + 1,
-    })
 }
 
-/// Offset of the `>` that closes a tag; a `>` inside quotes does not count.
-fn tag_close(bytes: &[u8]) -> Option<usize> {
-    let mut quote = None;
-    for (i, byte) in bytes.iter().enumerate() {
-        match (quote, byte) {
-            (None, b'>') => return Some(i),
-            (None, b'"' | b'\'') => quote = Some(byte),
-            (Some(open), byte) if open == byte => quote = None,
+/// Length of a comment that starts with `!--`.
+fn comment_length(text: &str) -> usize {
+    let mut at = 1;
+    while let Some(i) = text[at..].find("--") {
+        at += i + 1;
+        for end in ["->", "-!>"] {
+            if text[at..].starts_with(end) {
+                return at + end.len();
+            }
+        }
+    }
+    text.len()
+}
+
+/// Where the close tag of an element starts that contains only text.
+fn text_end(html: &str, mut at: usize, name: &str) -> usize {
+    while let Some(i) = html[at..].find("</") {
+        let close = at + i;
+        at = close + 2;
+        let found = html.get(at..at + name.len());
+        if found.is_some_and(|found| found.eq_ignore_ascii_case(name)) {
+            return close;
+        }
+    }
+    html.len()
+}
+
+/// Read attributes to the end of the tag. Returns whether one of them hides
+/// the element, and where the tag ends.
+fn read_attributes(html: &str, mut at: usize) -> (bool, usize) {
+    let after_spaces = |at: usize| html.len() - html[at..].trim_ascii_start().len();
+    let mut is_hidden = false;
+    loop {
+        at = after_spaces(at);
+        let rest = &html[at..];
+        let Some(first) = rest.chars().next() else {
+            return (is_hidden, at);
+        };
+        match first {
+            '>' => return (is_hidden, at + 1),
+            '/' => {
+                at += 1;
+                continue;
+            }
             _ => {}
         }
-    }
-    None
-}
+        // The first letter always belongs to the name, also a '='.
+        let length = rest[first.len_utf8()..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '='))
+            .map_or(rest.len(), |i| i + first.len_utf8());
+        let name = &rest[..length];
+        at = after_spaces(at + length);
 
-fn is_void(name: &str) -> bool {
-    VOID_TAGS.iter().any(|void| name.eq_ignore_ascii_case(void))
-}
-
-fn is_hidden(attributes: &str) -> bool {
-    if attributes.trim().is_empty() {
-        return false;
-    }
-    read_attributes(attributes).any(|(name, value)| {
-        if name.eq_ignore_ascii_case("hidden") {
-            return true;
+        let mut value = "";
+        if html[at..].starts_with('=') {
+            at = after_spaces(at + 1);
+            let rest = &html[at..];
+            if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
+                let length = rest[1..].find(quote).unwrap_or(rest.len() - 1);
+                value = &rest[1..1 + length];
+                at = (at + length + 2).min(html.len());
+            } else {
+                let length = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                value = &rest[..length];
+                at += length;
+            }
         }
-        name.eq_ignore_ascii_case("style") && style_hides(value)
-    })
-}
-
-fn read_attributes(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
-        let name_len = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/'))
-            .unwrap_or(rest.len());
-        if rest.is_empty() {
-            return None;
-        }
-        let name = &rest[..name_len];
-        rest = rest[name_len..].trim_start();
-        let Some(after_equals) = rest.strip_prefix('=') else {
-            if name_len == 0 {
-                rest = "";
-            }
-            return Some((name, ""));
-        };
-        let value_text = after_equals.trim_start();
-        let (value, after) = match value_text.chars().next() {
-            Some(quote @ ('"' | '\'')) => {
-                let body = &value_text[1..];
-                let end = body.find(quote).unwrap_or(body.len());
-                (&body[..end], body.get(end + 1..).unwrap_or(""))
-            }
-            _ => {
-                let end = value_text
-                    .find(char::is_whitespace)
-                    .unwrap_or(value_text.len());
-                (&value_text[..end], &value_text[end..])
-            }
-        };
-        rest = after;
-        Some((name, value))
-    })
+        is_hidden |= name.eq_ignore_ascii_case("hidden")
+            || (name.eq_ignore_ascii_case("style") && style_hides(value));
+    }
 }
 
 fn style_hides(style: &str) -> bool {
@@ -257,6 +285,49 @@ mod tests {
             to_text(r#"shown<div style="display:none">secret"#).trim(),
             "shown"
         );
+    }
+
+    #[test]
+    fn test_to_text_reads_tags_as_a_browser() {
+        for hidden in [
+            r#"<div hidden/>secret</div>"#,
+            r#"<div style="display:none"><div/>a</div>secret</div>"#,
+            r#"<p a"b>x<b hidden>secret</b>"</p>"#,
+            r#"<p a=b"c>x<b hidden>secret</b>"</p>"#,
+            r#"<p ="a>x<b hidden>secret</b>"</p>"#,
+            "<!-- --!><b hidden>secret</b><!-- -->",
+            "<!--><b hidden>secret</b><!-- -->",
+            "<b hidden><! </b >secret</b>",
+            "<b hidden></ </b>secret</b>",
+            "<b hidden><style></b></style>secret</b>",
+            "<b hidden><TITLE></b></TITLE>secret</b>",
+        ] {
+            let text = to_text(&format!("before {hidden} after"));
+            assert!(!text.contains("secret"), "{hidden} gave {text:?}");
+            assert!(text.contains("after"), "{hidden} gave {text:?}");
+        }
+        let shown = "<style>b { } /* <b hidden> */</style>shown";
+        assert_eq!(to_text(shown).trim(), "shown");
+    }
+
+    #[test]
+    fn test_to_text_hostile_input_takes_linear_time() {
+        for part in [
+            "<a",
+            "<a ",
+            "<!--",
+            "<!",
+            "</",
+            "<a b=\"",
+            "<b hidden>",
+            "<style>",
+        ] {
+            let html = part.repeat(200_000);
+            let start = std::time::Instant::now();
+            to_text(&html);
+            let time = start.elapsed();
+            assert!(time.as_secs() < 5, "{part:?} took {time:?}");
+        }
     }
 
     #[test]
