@@ -1,49 +1,60 @@
 # Changelog
 
-All notable changes to this project are documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+the versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+The first version that you can use with a real account. Version 0.1 had no
+release.
+
 ### Added
-- **TUI** (ratatui) over the Unix socket: accounts / folders /
-  conversations / detail panes, drafts and a full-screen composer, FTS5
-  search, live updates from the event bus, attachments, and a `:`-command
-  bar. Three curated themes (`dark` default, `light`, `high-contrast`).
-- **IMAP IDLE workers + reconciler**: real-time sync per account with
-  exponential backoff, OAuth re-auth between cycles, and bounded,
-  windowed UID fetches.
-- **SMTP submission** per account (implicit TLS / STARTTLS, `AUTH
-  PLAIN`/`LOGIN` and `XOAUTH2`).
-- **MCP bridge** (`postblox-mcp`): JSON-RPC over stdio, 14 tools,
-  per-tool / per-arg-pattern approval gates (fail-closed), and a
-  notification stream.
-- **Auth**: OS keyring `SecretStore` (AES-GCM file fallback) and Google
-  OAuth2 (Gmail), with token refresh.
-- `just demo` recipe and `postblox-demo-seed` binary that spin up a
-  self-contained local daemon, seed demo data, and launch the TUI — no
-  network, keyring, or OAuth required.
-- `postbloxd` daemon: Unix-socket IPC, length-prefixed JSON frames,
-  per-topic broadcast hub, length- and connection-bounded server.
-- SQLite schema (9 tables + FTS5 virtual table + 3 triggers), one
-  module per entity, in-memory test pool.
-- Pure-Rust MIME parser, reply extractor, threading, builder.
+
+- `postblox account add`: presets for Gmail, Fastmail, iCloud, Yahoo and Proton
+  Mail Bridge, a sign-in check on both servers, and Google sign-in in the
+  browser. `account password` and `account remove`.
+- `postblox setup claude` and `postblox setup codex`.
+- A command line with JSON output and fixed exit codes. It has the same tools as
+  the MCP server.
+- Rules for agents by action, recipient, agent and account, and a daily limit
+  for mail that they send without a question.
+- New senders: accept them, or block them and move their mail to spam.
+- Changes of mail go to the server: read, star, archive, move, trash, delete.
+- One inbox for all accounts, undo, reply to everybody, forward, filters in the
+  search, files from mail and from disk.
+- `postblox watch`, `postblox doctor`, `postblox stop`.
+- `just test-mail-server`: tests against Dovecot and a small SMTP server.
 
 ### Changed
-- Hardening pass ahead of the public release: bounded the IMAP fetch
-  path and added network-phase timeouts; checked port conversions;
-  capped in-flight IPC request handlers; redacted approval-notification
-  payloads forwarded to MCP clients; refused SMTP credentials over
-  unencrypted transports; display-width-aware TUI truncation; a TUI
-  panic hook that always restores the terminal; and various smaller
-  correctness, security, and contrast fixes.
+
+- One program, `postblox`, replaces `postbloxd`, `postblox-mcp` and
+  `postblox-demo-seed`. Commands start the daemon when they need it.
+- The socket is now `$XDG_RUNTIME_DIR/postblox/postblox.sock`.
+- The daemon checks the rules, and only you can approve. An approval is for the
+  exact draft that you saw.
+- The mail program is new: one list of conversations, one reader, and a page for
+  approvals. A long request must be read to its end before you can approve it.
+- A message that you write is saved as a draft when the terminal closes, and the
+  text stays when your editor fails.
+- Each account has one connection that stays open. A long download does not stop
+  other work, and it continues where it ended.
+- A conversation is found by `Message-ID`, not by subject.
+- Rust 1.98 is the oldest version that works. All dependencies are new.
+
+### Fixed
+
+- Reading mail into postblox marked it as read on the server.
+- Tools that answer with a list failed in Claude Code.
+- A search result could open another message, and the reply went to its sender.
+- Control characters in a mail reached the terminal.
+- Mail that arrived during a download was late or lost.
+- HTML mail lost the space between words, and hidden text reached agents.
+- Text below a picture, forwarded messages, invitations and the details of a
+  bounce were lost.
 
 ### Removed
-- `embeddings` module (dead code; semantic search will be agent / gateway
-  driven via a future read-only SQL tool).
-- Dead/unused internal helpers across the db, secrets, IMAP, and TUI
-  layers, and the unused root `mail-parser` dependency.
+
+- The old approval rules ("gates"). Rules of version 0.1 are not kept.
+- The profile `release-native`.
 
 [Unreleased]: https://github.com/numberyy/postblox/commits/main

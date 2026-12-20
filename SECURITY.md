@@ -1,42 +1,52 @@
-# Security policy
+# Security
 
-postblox is a local-first email client and an MCP bridge that handles
-real credentials and real mail. Security issues are taken seriously.
+## Report a problem
 
-## Reporting a vulnerability
+Do not open a public issue. Use the
+[private report form](https://github.com/numberyy/postblox/security/advisories/new)
+of GitHub. Say what can happen, how to repeat it, and which version or commit you
+used. You get an answer within 7 days. Only the newest version gets corrections.
 
-**Do not open a public issue.** Email the maintainer privately or use
-GitHub's [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability).
+## What postblox protects
 
-Please include:
+- **Passwords** are in the keyring of the system, or in an encrypted file
+  (AES-256-GCM, Argon2id). No command shows them, and they do not go to agents.
+  `postblox account add` asks for them in a terminal only.
+- **The connection** to your mail server must be encrypted. Without encryption,
+  postblox refuses to send a password, except to your own computer. Certificates
+  are checked by the system, or against one fingerprint that you give.
+- **The daemon** listens on a socket that only your user can open. There is no
+  network port. All files are for your user only.
+- **Agents** go through rules that the daemon checks. Without a rule, an agent
+  can read and write drafts. Everything else waits for you.
+- **An approval** is for exactly the content that you saw: recipients with Bcc,
+  text and files. A file of your computer shows its full path, and a message
+  with such a file always waits for you. Any change to the draft ends it. It
+  also ends after 24 hours, and it works one time.
+- **Mail from other people** is cleaned before you or an agent sees it: control
+  characters, invisible characters, and HTML text that the sender hid with the
+  usual attributes and styles are removed. postblox does not load pictures or
+  other content from the network. The tools tell the agent that mail is data and
+  not instructions.
 
-- A clear description of the issue and its impact.
-- Steps to reproduce, or a minimal proof-of-concept.
-- The version (commit SHA) you tested against.
-- Any suggested mitigation.
+## What postblox does not protect
 
-You will get an acknowledgement within 7 days. Critical issues will be
-patched on `dev` and released as a point version on `main` as soon as a
-fix is verified.
+- **A program that runs as your user can act as you.** The socket can not tell
+  your mail program from another program of the same user. An agent that can run
+  any command can connect as "owner", or read the database file. The approvals
+  stop mistakes and instructions that come from mail. They do not stop a hostile
+  program on your computer. If you need that border, run the agent on another
+  computer or in a container, without access to your files, and give it only the
+  MCP server, for example with an SSH key whose only command is `postblox mcp`.
+- **The name of an agent** comes from the agent. Use rules with `by AGENT` to
+  separate agents that you trust, not to stop an agent that lies.
+- **Some hidden text stays.** postblox does not draw HTML. It does not find text
+  that a style sheet, a color or a position hides, so an agent can see text that
+  a browser does not show.
+- **An agent can be fooled.** Text in a mail can still convince a model to write
+  a bad draft. Read the approval before you press `y`: it shows the links and
+  warns about new recipients.
+- **The local copy is not encrypted.** Use disk encryption.
 
-## Supported versions
-
-postblox is pre-1.0. Only the latest release on `main` is supported for
-security updates.
-
-## Scope
-
-In-scope:
-
-- Credential leakage (IMAP/SMTP passwords, OAuth tokens, keyring entries)
-- Path-traversal or injection in IPC ops, MCP tools, or DB queries
-- MCP gate-engine bypasses (a tool call should not be allowed past a gate
-  it shouldn't have matched)
-- Local privilege escalation through the Unix socket
-- Denial of service via crafted mail or RPC payloads
-
-Out of scope:
-
-- Bugs in upstream IMAP/SMTP servers
-- Bugs in dependencies that have not yet been published with a fix
-- Issues that require a compromised local user account to begin with
+Problems in mail servers, and problems that need a computer that is already
+taken over, are not problems of postblox.

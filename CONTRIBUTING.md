@@ -3,24 +3,20 @@
 Thanks for your interest! postblox is small and pre-1.0 — clarity beats
 ceremony. A few hard rules.
 
-## Branch model
-
-- **`main`** — stable; PRs land here.
-- **`dev`** — active development.
-- Open PRs against `main`. Use topic branches: `feat/<name>`,
-  `fix/<name>`, `docs/<name>`, `chore/<name>`.
+Open PRs against `main`. Use topic branches: `feat/<name>`, `fix/<name>`,
+`docs/<name>`, `chore/<name>`.
 
 ## Before opening a PR
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check        # optional locally; CI enforces
+just check              # format, lints, tests
+just test-mail-server   # tests with Dovecot; needs podman or docker
+just demo               # the mail program with invented mail
+just bench              # times of the common requests
 ```
 
-Or just `just check`. CI runs the same across Linux + macOS plus an MSRV
-build. PRs must be green before review.
+CI runs the same across Linux + macOS plus an MSRV build. PRs must be green
+before review.
 
 ## Commit style
 
@@ -31,8 +27,8 @@ mood, one logical change per commit.
 feat: add inbox sync worker
 fix: correct thread assignment for In-Reply-To headers
 test: cover MIME boundary edge cases
-docs: clarify MCP gate evaluation order
-chore: bump sqlx to 0.8.6
+docs: explain the rules for agents
+chore: update sqlx
 ```
 
 ## Code style
@@ -52,7 +48,7 @@ These are hard rules, not suggestions — a violation is a PR comment.
 5. **Comments explain WHY, not WHAT.** If you need a comment to say what
    the code does, simplify the code instead.
 6. **`thiserror` per module — no giant `AppError`.** `anyhow` is confined
-   to `src/bin/*` and `src/main.rs`. Error messages are lowercase with no
+   to `src/bin/`, `examples/` and `benches/`. Error messages are lowercase with no
    trailing punctuation.
 7. **Never `let _ = <Result>`** without a `// best-effort …` comment
    explaining why the error is dropped.
@@ -65,9 +61,15 @@ These are hard rules, not suggestions — a violation is a PR comment.
 ### Layering
 
 - `crates/postblox-mail/` MUST NOT import any framework crate — no tokio,
-  sqlx, reqwest, ratatui, lettre, or anyhow. It owns the parser, builder,
-  reply extraction, and threading as framework-free code.
-- No module opens its own DB connection — the pool comes from the daemon.
+  sqlx, reqwest, ratatui, lettre, or anyhow. It owns the parser, the builder,
+  replies, and the cleaning of text and HTML as framework-free code.
+- Only the daemon opens the database, the keyring and connections to mail
+  servers. The mail program, the command line and the MCP server send it an
+  `Op` (`src/ops.rs`) over the socket.
+- The daemon decides what an agent may do (`src/daemon/policy.rs`). A client is
+  never the only place of a check.
+- A tool for agents is one entry in `src/tools.rs`. The MCP server and the
+  command line both come from it.
 
 ### Naming
 
@@ -78,7 +80,10 @@ These are hard rules, not suggestions — a violation is a PR comment.
 ## Tests
 
 - New module → tests for that module. No exceptions.
-- Integration tests run against an in-memory pool: `db::test_pool()`.
+- Database tests use an in-memory pool: `db::test_pool()`. Tests of sync and of
+  the daemon use a mail server in memory: `imap::fake::FakeServer`.
+- `tests/program.rs` starts the real program. `tests/mail_server/` uses a real
+  IMAP server.
 - Edge cases (empty/zero, one, many, boundary, malformed, unicode,
   concurrent) are mandatory, not optional.
 - Test naming: `test_<thing>_<scenario>_<expected_result>`.
