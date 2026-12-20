@@ -68,7 +68,7 @@ see, and `:` to find a command by its name.
 | `enter` `q` | open, back |
 | `r` `R` `f` `c` | reply, reply to everybody, forward, write |
 | `e` `d` `m` `!` | archive, trash, move, spam |
-| `x` `z` | select more than one, undo |
+| `x` `z` | select more than one; undo, or stop a message that you just sent |
 | `l` | open a link: you see the full address first |
 | `o` `S` | see the files of a message, save all of them |
 | `/` | search: `from:ann is:unread after:7d "exact words" -without` |
@@ -84,6 +84,10 @@ with colored blocks. Pictures on the internet are never loaded, because they tel
 the sender that you read the mail.
 
 To attach files, press `ctrl-a` in the composer, or drop them on the terminal.
+
+Each message waits 10 seconds before it goes out, also a message of an agent. The
+bottom line shows it, and `z` stops it: it is a draft again. Change the time with
+`undo_seconds` in the settings.
 
 When an agent waits for your approval, postblox rings the bell. It also tells the
 terminal with the [Program Status

@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, Notify};
 
 use super::{Daemon, Services};
 use crate::auth::MailCredential;
 use crate::config::AgentsConfig;
 use crate::db::{self, rules::NewRule, search::SearchHit};
 use crate::imap::fake::FakeServer;
-use crate::ipc::{Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
+use crate::ipc::{hub::HubEvent, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
 use crate::mail::{links::Link, parser::parse, ReplyKind};
 use crate::models::{
     Account, Action, Approval, ApprovalState, DraftId, Effect, MessageFlags, MessageId, SendState,
@@ -135,6 +135,18 @@ fn mail(id: &str, headers: &str, body: &str) -> String {
 impl Lab {
     /// A daemon without accounts.
     async fn empty(agents: AgentsConfig) -> Self {
+        Self::start(agents, Duration::ZERO).await
+    }
+
+    /// A daemon with one account that holds each message.
+    async fn holding(undo_time: Duration) -> Self {
+        let lab = Self::start(AgentsConfig::default(), undo_time).await;
+        lab.add_account(ME, "pass").await.unwrap();
+        lab.sync().await;
+        lab
+    }
+
+    async fn start(agents: AgentsConfig, undo_time: Duration) -> Self {
         let files = tempfile::tempdir().unwrap();
         let path = files.path().join("postblox.db");
         let server = FakeServer::new();
@@ -158,6 +170,7 @@ impl Lab {
                 first_retry: Duration::from_millis(10),
                 last_retry: Duration::from_millis(40),
             },
+            undo_time,
             agents,
         })
         .await
@@ -290,6 +303,18 @@ impl Lab {
     async fn decide(&self, approve: bool) -> Result<Approval, RpcError> {
         let id = self.approvals().await.pop().expect("a request").id;
         self.owner(Op::ApprovalDecide { id, approve }).await
+    }
+
+    /// Stop the next message that the daemon holds.
+    async fn stop_next(&self, mut events: broadcast::Receiver<HubEvent>) -> Value {
+        loop {
+            let (topic, data) = events.recv().await.unwrap();
+            if topic == Topic::SendHeld {
+                let draft_id = serde_json::from_value(data["draft_id"].clone()).unwrap();
+                let _: Value = self.owner(Op::SendStop { draft_id }).await.unwrap();
+                return Value::clone(&data);
+            }
+        }
     }
 
     async fn result(&self, answer: &Value) -> Value {
@@ -643,6 +668,115 @@ async fn test_send_runs_to_its_end_when_the_client_goes_away() {
     lab.daemon.stop().await;
     assert_eq!(lab.smtp.sent(), 1);
     assert_eq!(lab.server.change(|s| s.folder("Sent").messages.len()), 1);
+}
+
+/// Longer than a test.
+const LONG: Duration = Duration::from_secs(3600);
+
+#[tokio::test]
+async fn test_stopped_message_is_a_draft_again() {
+    let lab = Lab::holding(LONG).await;
+    let draft = lab.draft(&lab.owner, "ann@example.com").await;
+    let events = lab.daemon.hub.subscribe();
+    let (answer, event) = tokio::join!(lab.owner::<Value>(send(draft)), lab.stop_next(events));
+    assert_eq!(answer.unwrap()["status"], "stopped");
+    assert_eq!(event["title"], "send to ann@example.com: Hi");
+    assert_eq!(event["milliseconds"], 3_600_000);
+    assert_eq!(lab.smtp.sent(), 0);
+
+    let view: DraftView = lab.owner(Op::DraftGet { id: draft }).await.unwrap();
+    assert_eq!(view.draft.send_state, None);
+    let stop = Op::SendStop { draft_id: draft };
+    assert_eq!(code(lab.owner::<Value>(stop).await), ErrorCode::Conflict);
+    let audit: Vec<Value> = lab.owner(Op::AuditList { limit: 1 }).await.unwrap();
+    let what = &audit[0]["details"]["what"];
+    assert_eq!(what, "stop: send to ann@example.com: Hi");
+}
+
+#[tokio::test]
+async fn test_message_goes_out_after_the_time_and_can_not_be_stopped_then() {
+    let lab = Lab::holding(Duration::from_millis(50)).await;
+    let draft = lab.draft(&lab.owner, "ann@example.com").await;
+    let answer: Value = lab.owner(send(draft)).await.unwrap();
+    assert_eq!(answer["status"], "done");
+    assert_eq!(lab.smtp.sent(), 1);
+
+    let gate = Arc::new(Notify::new());
+    *lab.smtp.gate.lock().unwrap() = Some(gate.clone());
+    let draft = lab.draft(&lab.owner, "ann@example.com").await;
+    let late = async {
+        while !lab.daemon.held.lock().await.contains_key(&draft) {
+            tokio::task::yield_now().await;
+        }
+        while lab.daemon.held.lock().await.contains_key(&draft) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stop = Op::SendStop { draft_id: draft };
+        assert_eq!(code(lab.owner::<Value>(stop).await), ErrorCode::Conflict);
+        gate.notify_one();
+    };
+    let (answer, ()) = tokio::join!(lab.owner::<Value>(send(draft)), late);
+    assert_eq!(answer.unwrap()["status"], "done");
+    assert_eq!(lab.smtp.sent(), 2);
+}
+
+#[tokio::test]
+async fn test_daemon_that_stops_sends_what_it_holds() {
+    let lab = Lab::holding(LONG).await;
+    let draft = lab.draft(&lab.owner, "ann@example.com").await;
+    let mut events = lab.daemon.hub.subscribe();
+    let stop = async {
+        while events.recv().await.unwrap().0 != Topic::SendHeld {}
+        lab.daemon.stop().await;
+    };
+    let (answer, ()) = tokio::join!(lab.owner::<Value>(send(draft)), stop);
+    assert_eq!(answer.unwrap()["status"], "done");
+    assert_eq!(lab.smtp.sent(), 1);
+}
+
+#[tokio::test]
+async fn test_stopped_second_send_still_has_an_unknown_result() {
+    let lab = Lab::holding(LONG).await;
+    let draft_id = lab.draft(&lab.owner, "ann@example.com").await;
+    let unknown = Some(SendState::Unknown);
+    db::drafts::set_send_state(&lab.daemon.pool, draft_id, unknown)
+        .await
+        .unwrap();
+    let again = Op::Change(Change::Send {
+        draft_id,
+        resend: true,
+        seen: None,
+    });
+    let events = lab.daemon.hub.subscribe();
+    let (answer, _) = tokio::join!(lab.owner::<Value>(again), lab.stop_next(events));
+    assert_eq!(answer.unwrap()["status"], "stopped");
+    let view: DraftView = lab.owner(Op::DraftGet { id: draft_id }).await.unwrap();
+    assert_eq!(view.draft.send_state, unknown);
+}
+
+#[tokio::test]
+async fn test_message_of_an_agent_that_was_stopped_needs_the_person() {
+    let lab = Lab::holding(LONG).await;
+    let draft = lab.draft(&lab.agent, "ann@example.com").await;
+    let request = lab.agent(send(draft)).await.unwrap();
+    let events = lab.daemon.hub.subscribe();
+    let (decision, _) = tokio::join!(lab.decide(true), lab.stop_next(events));
+    decision.unwrap();
+    let result = lab.result(&request).await;
+    assert_eq!(result["status"], "denied", "{result}");
+    let next = result["result"]["next"].as_str().unwrap();
+    assert!(next.starts_with("The person stopped this message"));
+
+    lab.rule(Action::Send, Effect::Allow, None).await;
+    let draft = lab.draft(&lab.agent, "ann@example.com").await;
+    let events = lab.daemon.hub.subscribe();
+    let (answer, _) = tokio::join!(lab.agent(send(draft)), lab.stop_next(events));
+    assert_eq!(answer.unwrap()["status"], "stopped");
+    let again = lab.agent(send(draft)).await.unwrap();
+    assert_eq!(again["status"], "pending_approval");
+    let stop = Op::SendStop { draft_id: draft };
+    assert_eq!(code(lab.agent(stop).await), ErrorCode::Denied);
+    assert_eq!(lab.smtp.sent(), 0);
 }
 
 #[tokio::test]

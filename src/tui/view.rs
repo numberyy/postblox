@@ -155,6 +155,23 @@ fn mail_title(app: &App) -> String {
 }
 
 fn bottom_lines(app: &App, theme: &Theme, columns: usize) -> Vec<Line<'static>> {
+    let held = app.held().map(|(seconds, title)| {
+        let key = match app.place() {
+            Place::Composer => "ctrl-z",
+            _ => "z",
+        };
+        let text = format!(" {key} stops it, {seconds} s: {title}");
+        Line::styled(fit(&text, columns), theme.command)
+    });
+    let mut lines = match &app.notice {
+        None if held.is_some() => Vec::new(),
+        _ => notice_or_keys(app, theme, columns),
+    };
+    lines.extend(held);
+    lines
+}
+
+fn notice_or_keys(app: &App, theme: &Theme, columns: usize) -> Vec<Line<'static>> {
     if let Some(notice) = &app.notice {
         let style = if notice.is_error {
             theme.error

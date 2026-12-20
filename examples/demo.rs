@@ -216,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
         ]))),
         smtp: Arc::new(NoDelivery),
         sync: Default::default(),
+        undo_time: std::time::Duration::from_secs(10),
         agents: AgentsConfig::default(),
     })
     .await?;

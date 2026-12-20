@@ -796,6 +796,55 @@ fn test_failed_send_names_the_drafts_and_quitting_before_it_asks() {
 }
 
 #[test]
+fn test_message_can_be_stopped_and_opens_again() {
+    let mut lab = Lab::new(&["one"]);
+    lab.press("e");
+    lab.reply(Ok(json!({"status": "done"})));
+    let view = draft(lab.account.id, "ann@example.com");
+    let hold = json!({
+        "draft_id": view.draft.id, "title": "send to ann@example.com: Plan", "milliseconds": 10_000,
+    });
+    lab.event(Topic::SendHeld, hold.clone());
+    lab.sees("z stops it, 9 s: send to ann@example.com: Plan");
+    lab.press("z");
+    assert!(
+        matches!(lab.calls.last().unwrap().op, Op::SendStop { draft_id } if draft_id == view.draft.id)
+    );
+    lab.reply(Ok(Value::Null));
+    assert!(matches!(lab.calls.last().unwrap().op, Op::DraftGet { id } if id == view.draft.id));
+    lab.reply(Ok(serde_json::to_value(&view).unwrap()));
+    lab.sees("It was not sent. Here is the draft");
+    lab.sees("To       ann@example.com");
+
+    lab.event(Topic::SendHeld, hold);
+    lab.sees("ctrl-z stops it");
+    lab.control('z');
+    lab.reply(Ok(Value::Null));
+    lab.sees("It was not sent. It is in Drafts");
+    lab.control('z');
+    assert!(
+        lab.calls.is_empty(),
+        "the archived mail is not for this key"
+    );
+    lab.sees("No message waits any more");
+}
+
+#[test]
+fn test_message_that_went_out_is_not_offered_for_a_stop() {
+    let mut lab = Lab::new(&["one"]);
+    lab.press("e");
+    lab.reply(Ok(json!({"status": "done"})));
+    let hold = json!({"draft_id": DraftId::new(), "title": "send to x: y", "milliseconds": 1500});
+    lab.event(Topic::SendHeld, hold);
+    lab.sees("z stops it, 1 s");
+    lab.app.now += Duration::from_secs(1);
+    assert!(lab.app.on_tick(), "the line must go away");
+    assert!(!lab.screen().contains("stops it"));
+    lab.press("z");
+    assert!(matches!(lab.change(), Change::Move { .. }));
+}
+
+#[test]
 fn test_failed_save_keeps_the_text() {
     let mut lab = Lab::new(&[]);
     lab.press("c");

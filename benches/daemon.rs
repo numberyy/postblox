@@ -99,6 +99,7 @@ async fn start(directory: &std::path::Path) -> anyhow::Result<(Client, Client, i
         imap: Arc::new(FakeServer::new()),
         smtp: Arc::new(LiveSubmitter),
         sync: Default::default(),
+        undo_time: std::time::Duration::ZERO,
         agents: AgentsConfig::default(),
     })
     .await?;

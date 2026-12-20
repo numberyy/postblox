@@ -16,6 +16,8 @@ pub struct Config {
     pub secrets: SecretsConfig,
     /// Looks of the TUI.
     pub tui: TuiConfig,
+    /// How mail goes out.
+    pub sending: SendingConfig,
     /// Limits for agents.
     pub agents: AgentsConfig,
 }
@@ -75,6 +77,35 @@ impl std::fmt::Debug for Passphrase {
 pub struct TuiConfig {
     /// Colors at the start.
     pub theme: ThemeName,
+}
+
+/// Longest [`SendingConfig::undo_seconds`]. An agent waits for the end of its
+/// send, and its client gives up after about a minute.
+const MAX_UNDO_SECONDS: u8 = 30;
+
+/// `[sending]`
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SendingConfig {
+    /// Seconds in which the person can stop a message. With 0, it goes out at
+    /// once.
+    #[serde(deserialize_with = "undo_seconds")]
+    pub undo_seconds: u8,
+}
+
+impl Default for SendingConfig {
+    fn default() -> Self {
+        Self { undo_seconds: 10 }
+    }
+}
+
+fn undo_seconds<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u8, D::Error> {
+    let seconds = u8::deserialize(value)?;
+    if seconds > MAX_UNDO_SECONDS {
+        let text = format!("undo_seconds can be 0 to {MAX_UNDO_SECONDS}");
+        return Err(serde::de::Error::custom(text));
+    }
+    Ok(seconds)
 }
 
 /// `[agents]`
@@ -160,6 +191,7 @@ mod tests {
             assert_eq!(config.tui.theme, ThemeName::Dark);
             assert_eq!(config.agents.sends_per_day, 20);
             assert!(!config.agents.screen_new_senders);
+            assert_eq!(config.sending.undo_seconds, 10);
         }
     }
 
@@ -167,7 +199,7 @@ mod tests {
     fn test_load_reads_every_setting() {
         let config = read(
             "[secrets]\nbackend = \"file\"\npassphrase = \"hunter2\"\npath = \"/s\"\n\
-             [tui]\ntheme = \"hc\"\n\
+             [tui]\ntheme = \"hc\"\n[sending]\nundo_seconds = 30\n\
              [agents]\nsends_per_day = 0\nscreen_new_senders = true\n",
         )
         .unwrap();
@@ -178,6 +210,7 @@ mod tests {
         assert_eq!(passphrase.0.as_str(), "hunter2");
         assert_eq!(path.unwrap(), Path::new("/s"));
         assert_eq!(config.tui.theme, ThemeName::HighContrast);
+        assert_eq!(config.sending.undo_seconds, 30);
         assert_eq!(config.agents.sends_per_day, 0);
         assert!(config.agents.screen_new_senders);
     }
@@ -190,6 +223,7 @@ mod tests {
             "[tui]\ntheme = \"wat\"",
             "[tui]\nextra = 1",
             "[agents]\nsends_per_day = -1",
+            "[sending]\nundo_seconds = 31",
             "[secrets]\npassphrase = \"x\"",
             "[secrets]\nbackend = \"file\"",
             "[secrets]\nbackend = \"file\"\npassphrase = \"\"",

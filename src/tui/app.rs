@@ -72,6 +72,8 @@ pub(super) enum Then {
     },
     Saved,
     Sent,
+    /// The person stopped this message.
+    Stopped(DraftId),
     /// Mail changed on the server.
     Changed {
         number: u64,
@@ -344,6 +346,14 @@ pub(super) struct Notice {
     until: Instant,
 }
 
+/// A message that the person can still stop.
+#[derive(Debug, Deserialize)]
+struct HeldMessage {
+    draft_id: DraftId,
+    title: String,
+    milliseconds: u64,
+}
+
 /// Something that only the loop around the terminal can do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Errand {
@@ -394,6 +404,8 @@ pub(super) struct App {
     visit: u64,
     /// Messages on their way to the mail server.
     sending: usize,
+    /// Messages that go out at these times, the newest one last.
+    held: Vec<(Instant, HeldMessage)>,
 }
 
 impl App {
@@ -427,7 +439,16 @@ impl App {
             refreshed: None,
             visit: 0,
             sending: 0,
+            held: Vec::new(),
         }
+    }
+
+    /// The message that the next undo stops: seconds until it goes out, and
+    /// what it is.
+    pub(super) fn held(&self) -> Option<(u64, &str)> {
+        let (end, message) = self.held.last()?;
+        let left = end.saturating_duration_since(self.now);
+        Some((left.as_millis().div_ceil(1000) as u64, &message.title))
     }
 
     /// Where the keys go, apart from an overlay.
@@ -524,10 +545,12 @@ impl App {
         if self.is_connected && !self.refreshed.is_some_and(is_early) {
             self.refresh();
         }
+        let has_countdown = !self.held.is_empty();
+        self.held.retain(|(end, _)| *end > self.now);
         // Kitty before version 0.51 shows a new picture only at the next change.
         let has_picture =
             matches!(&self.file, Some(file) if matches!(file.look, FileLook::Picture(_)));
-        is_over || has_picture
+        is_over || has_picture || has_countdown
     }
 
     /// Load what changed.
@@ -629,9 +652,15 @@ impl App {
                 self.sending -= 1;
                 match data["warning"].as_str() {
                     Some(warning) => self.complain(warning),
-                    None => self.say("Sent"),
+                    None if data["status"] == "done" => self.say("Sent"),
+                    None => {}
                 }
             }
+            Then::Stopped(id) if self.composer.is_none() => {
+                self.say("It was not sent. Here is the draft");
+                self.open_later(Op::DraftGet { id }, Opened::Draft);
+            }
+            Then::Stopped(_) => self.say("It was not sent. It is in Drafts"),
             Then::Changed { number, text } => {
                 let has_undo = self.mail.end_change(number, true);
                 if let Some(text) = text {
@@ -678,7 +707,11 @@ impl App {
             Then::Say { part, .. } => {
                 self.stale.insert(part);
             }
-            Then::Show(_) | Then::Open { .. } | Then::Exported(_) | Then::Nothing => {}
+            Then::Show(_)
+            | Then::Open { .. }
+            | Then::Exported(_)
+            | Then::Stopped(_)
+            | Then::Nothing => {}
         }
         error
     }
@@ -793,6 +826,12 @@ impl App {
             }
             Topic::ApprovalDecided => {
                 self.stale.extend([Part::Approvals, Part::Drafts]);
+            }
+            Topic::SendHeld => {
+                if let Ok(message) = HeldMessage::deserialize(&event.data) {
+                    let end = self.now + Duration::from_millis(message.milliseconds);
+                    self.held.push((end, message));
+                }
             }
             Topic::Lagged => self.reload_all(),
         }
@@ -1430,7 +1469,15 @@ impl App {
         self.toggle(FLAGGED, ["Star removed", "Star added"], mark);
     }
 
+    /// Stop the newest message that did not go out yet, else undo the last
+    /// change of mail.
     fn undo(&mut self) {
+        if let Some((_, HeldMessage { draft_id, .. })) = self.held.pop() {
+            return self.call(Op::SendStop { draft_id }, Then::Stopped(draft_id));
+        }
+        if self.composer.is_some() {
+            return self.say("No message waits any more");
+        }
         match self.mail.undo() {
             Ok(changes) => {
                 for change in changes {

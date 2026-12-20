@@ -132,6 +132,7 @@ async fn connect() -> Result<Connection, LaunchError> {
         Topic::DraftUpdated,
         Topic::ApprovalRequested,
         Topic::ApprovalDecided,
+        Topic::SendHeld,
     ];
     client.subscribe(&topics).await?;
     Ok((client, events))

@@ -158,6 +158,25 @@ pub async fn set_send_state(
     Ok(())
 }
 
+/// The person stopped the send of a draft. It gets the state from before and
+/// belongs to the person, whoever wrote it.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the update fails.
+pub async fn give_back(
+    pool: &SqlitePool,
+    id: DraftId,
+    state: Option<SendState>,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE drafts SET send_state = ?, created_by = 'user' WHERE id = ?")
+        .bind(state)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Drafts that were being sent when the daemon stopped have an unknown
 /// result.
 ///
