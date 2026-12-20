@@ -26,7 +26,9 @@ used. You get an answer within 7 days. Only the newest version gets corrections.
 - **Mail from other people** is cleaned before you or an agent sees it: control
   characters, invisible characters, and HTML text that the sender hid with the
   usual attributes and styles are removed. postblox does not load pictures or
-  other content from the network. The tools tell the agent that mail is data and
+  other content from the network. The one exception is an unsubscribe that you
+  confirm: one request over HTTPS to the address that you saw, without cookies or
+  redirects, and never to a private network. The tools tell the agent that mail is data and
   not instructions.
 
 ## What postblox does not protect
@@ -45,7 +47,8 @@ used. You get an answer within 7 days. Only the newest version gets corrections.
   a browser does not show.
 - **Not each false sender has a warning.** postblox compares the names and sites
   of new senders with the ones that you know. It does not check the signature of
-  mail, so a message with the exact address of a known person has no warning.
+  mail, so a message with the exact address of a known person has no warning. For
+  an unsubscribe, it only checks that a signature names the headers.
 - **A hidden message can show in other mail.** A rule such as `deny read with
   ADDRESS` hides messages, not facts. A reply from another person can quote the
   text, and the number of messages in a folder still counts the hidden ones.

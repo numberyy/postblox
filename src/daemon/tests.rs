@@ -15,13 +15,14 @@ use crate::config::AgentsConfig;
 use crate::db::{self, rules::NewRule, search::SearchHit};
 use crate::imap::fake::FakeServer;
 use crate::ipc::{hub::HubEvent, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
-use crate::mail::{links::Link, parser::parse, ReplyKind};
+use crate::mail::{links::Link, parser::parse, unsubscribe::Unsubscribe, ReplyKind};
 use crate::models::{
     Account, Action, Approval, ApprovalState, DraftId, Effect, MessageFlags, MessageId, SendState,
     SenderState, SyncStatus, TransportSecurity,
 };
 use crate::net::MailServer;
 use crate::oauth::google::{GoogleOAuth, GoogleOAuthConfig, GoogleOAuthError, GoogleOAuthToken};
+use crate::one_click::{OneClick, OneClickError};
 use crate::ops::{
     AttachmentSource, AttachmentView, Change, Credential, DraftPatch, DraftView, FolderView,
     MessageView, Op, Prepared, Preview, ReplySource, Role,
@@ -78,6 +79,23 @@ impl SmtpSubmitter for FakeSmtp {
     }
 }
 
+/// Remembers requests to mailing lists instead of sending them.
+#[derive(Default)]
+struct FakeLists {
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl OneClick for FakeLists {
+    async fn leave(&self, url: &str) -> Result<(), OneClickError> {
+        if url.contains("broken") {
+            return Err(OneClickError::Address);
+        }
+        self.asked.lock().unwrap().push(url.into());
+        Ok(())
+    }
+}
+
 /// Gives `token-1` for a code and `token-2` for a renewal.
 #[derive(Default)]
 struct FakeGoogle {
@@ -121,6 +139,7 @@ struct Lab {
     server: FakeServer,
     smtp: Arc<FakeSmtp>,
     google: Arc<FakeGoogle>,
+    lists: Arc<FakeLists>,
     owner: Session,
     agent: Session,
     files: tempfile::TempDir,
@@ -153,6 +172,7 @@ impl Lab {
         let server = FakeServer::new();
         let smtp = Arc::new(FakeSmtp::default());
         let google = Arc::new(FakeGoogle::default());
+        let lists = Arc::new(FakeLists::default());
         let secrets = FileSecretStore::with_params(
             files.path().join("secrets.bin"),
             "test",
@@ -171,6 +191,7 @@ impl Lab {
                 first_retry: Duration::from_millis(10),
                 last_retry: Duration::from_millis(40),
             },
+            one_click: lists.clone(),
             undo_time,
             agents,
         })
@@ -181,6 +202,7 @@ impl Lab {
             server,
             smtp,
             google,
+            lists,
             owner: Session::new(),
             agent: Session::new(),
             files,
@@ -1614,6 +1636,112 @@ async fn test_false_sender_is_named_to_the_person_and_not_to_an_agent() {
             "first message to ann@examp1e.com"
         ]
     );
+}
+
+/// A newsletter that takes one request at this address.
+fn newsletter(id: &str, url: &str) -> String {
+    let headers = format!(
+        "DKIM-Signature: v=1; h=From:List-Unsubscribe:List-Unsubscribe-Post; b=x\r\n\
+         List-Unsubscribe: <{url}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+    );
+    mail(id, &headers, "news")
+}
+
+fn leave(id: MessageId) -> Op {
+    Op::Change(Change::Unsubscribe { id })
+}
+
+#[tokio::test]
+async fn test_person_leaves_a_list_with_one_request() {
+    let url = "https://a.example/u?x=1";
+    let broken = newsletter("two", "https://broken.example/u");
+    let lab = Lab::new(&[newsletter("one", url), broken, mail("three", "", "x")]).await;
+    let id = lab.id("one").await;
+    let preview: Preview = lab.owner(Op::MessageList { id }).await.unwrap();
+    let Preview::Unsubscribe { from, way, .. } = preview else {
+        panic!("expected an unsubscribe");
+    };
+    assert_eq!(from, "ann@example.com");
+    assert_eq!(way, Unsubscribe::Request { url: url.into() });
+    assert!(
+        lab.lists.asked.lock().unwrap().is_empty(),
+        "nobody said yes"
+    );
+
+    let answer: Value = lab.owner(leave(id)).await.unwrap();
+    assert_eq!(answer["status"], "done");
+    assert_eq!(*lab.lists.asked.lock().unwrap(), [url]);
+    let audit: Vec<Value> = lab.owner(Op::AuditList { limit: 1 }).await.unwrap();
+    assert_eq!(audit[0]["action"], "message.unsubscribe");
+    assert_eq!(
+        audit[0]["details"]["what"],
+        "unsubscribe from ann@example.com"
+    );
+
+    let refused = lab.owner::<Value>(leave(lab.id("two").await)).await;
+    assert_eq!(code(refused), ErrorCode::Refused);
+    let id = lab.id("three").await;
+    for op in [Op::MessageList { id }, leave(id)] {
+        assert_eq!(code(lab.owner::<Value>(op).await), ErrorCode::NotFound);
+    }
+}
+
+#[tokio::test]
+async fn test_list_that_wants_a_message_gets_one_that_can_be_stopped() {
+    let header = "List-Unsubscribe: <mailto:out@a.example?subject=stop&body=id%3D7>\r\n";
+    let lab = Lab::holding(Duration::from_millis(50)).await;
+    lab.server
+        .change(|s| s.deliver("INBOX", mail("one", header, "x").as_str()));
+    lab.sync().await;
+    let id = lab.id("one").await;
+    let mut events = lab.daemon.hub.subscribe();
+    let answer: Value = lab.owner(leave(id)).await.unwrap();
+    assert_eq!(answer["status"], "done");
+    let mut was_held = false;
+    while let Ok((topic, _)) = events.try_recv() {
+        was_held |= topic == Topic::SendHeld;
+    }
+    assert!(was_held);
+    let sent = lab.smtp.sent.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.recipients, ["out@a.example"]);
+    let sent = parse(&sent.mime).unwrap();
+    assert_eq!(sent.subject.as_deref(), Some("stop"));
+    assert_eq!(sent.text_body.as_deref().map(str::trim), Some("id=7"));
+
+    let header = "List-Unsubscribe: <mailto:out@@a>\r\n";
+    lab.server
+        .change(|s| s.deliver("INBOX", mail("two", header, "x").as_str()));
+    lab.sync().await;
+    let wrong = lab.owner::<Value>(leave(lab.id("two").await)).await;
+    assert_eq!(code(wrong), ErrorCode::BadArgs);
+    let drafts: Vec<Value> = lab.owner(Op::DraftList { account: None }).await.unwrap();
+    assert!(drafts.is_empty());
+}
+
+#[tokio::test]
+async fn test_agent_always_asks_before_it_leaves_a_list() {
+    let url = "https://a.example/u";
+    let page = mail("two", "List-Unsubscribe: <https://a.example/page>\r\n", "x");
+    let lab = Lab::new(&[newsletter("one", url), page]).await;
+    let (id, page) = (lab.id("one").await, lab.id("two").await);
+    assert_eq!(code(lab.agent(leave(page)).await), ErrorCode::Refused);
+
+    lab.rule(Action::Change, Effect::Allow, None).await;
+    let request = lab.agent(leave(id)).await.unwrap();
+    assert_eq!(request["status"], "pending_approval");
+    let preview = lab.approvals().await.pop().unwrap().preview;
+    assert_eq!(preview["way"]["url"], url);
+    assert!(lab.lists.asked.lock().unwrap().is_empty());
+    lab.decide(true).await.unwrap();
+    assert_eq!(lab.result(&request).await["status"], "done");
+    assert_eq!(*lab.lists.asked.lock().unwrap(), [url]);
+
+    lab.rule(Action::Change, Effect::Deny, None).await;
+    assert_eq!(code(lab.agent(leave(id)).await), ErrorCode::Denied);
+    lab.rule(Action::Read, Effect::Deny, None).await;
+    assert_eq!(code(lab.agent(leave(id)).await), ErrorCode::NotFound);
+    let look = lab.agent(Op::MessageList { id }).await;
+    assert_eq!(code(look), ErrorCode::Denied);
 }
 
 #[tokio::test]

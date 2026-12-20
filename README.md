@@ -68,6 +68,7 @@ see, and `:` to find a command by its name.
 | `enter` `q` | open, back |
 | `r` `R` `f` `c` | reply, reply to everybody, forward, write |
 | `e` `d` `m` `!` | archive, trash, move, spam |
+| `U` | unsubscribe from the mailing list of an open message |
 | `x` `z` | select more than one; undo, or stop a message that you just sent |
 | `l` | open a link: you see the full address first |
 | `o` `S` | see the files of a message, save all of them |
@@ -147,7 +148,8 @@ deny read  [with ADDRESS] [subject "TEXT"] [by AGENT] [in ACCOUNT]
 The strictest rule wins. `*` stands for any text in an address, and commas
 separate addresses. Every recipient must be allowed. One request of an agent has
 100 messages or fewer, so that you can see each of them. Agents can not delete
-for ever, add accounts, change rules, or approve.
+for ever, add accounts, change rules, or approve. An agent can ask to unsubscribe
+from a mailing list, but no rule allows that: you see the address and decide.
 
 Hide mail from agents with the second form: `deny read with *@bank.example`, or
 `deny read subject "salary review"`. It hides each message from, to or in copy to

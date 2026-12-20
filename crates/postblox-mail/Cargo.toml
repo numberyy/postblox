@@ -13,6 +13,7 @@ chrono = { workspace = true }
 idna = "1"
 mail-builder = { version = "2.0.2", default-features = false }
 mail-parser = { version = "1", features = ["full_encoding"] }
+percent-encoding = "2"
 serde = { workspace = true }
 strsim = "0.11"
 thiserror = { workspace = true }

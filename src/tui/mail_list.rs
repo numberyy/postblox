@@ -405,7 +405,7 @@ fn apply(change: &Change, rows: &mut Rows<Conversation>) {
         | Change::Move { ids, .. }
         | Change::Trash { ids }
         | Change::Purge { ids } => ids,
-        Change::Send { .. } => return,
+        Change::Send { .. } | Change::Unsubscribe { .. } => return,
     };
     for row in &mut rows.items {
         row.hits.retain(|hit| !leaving.contains(&hit.message.id));
