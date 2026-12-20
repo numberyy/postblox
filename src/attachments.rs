@@ -332,7 +332,10 @@ mod tests {
             content_id: None,
         }];
         let root = attachment_root(&pool).await.unwrap();
-        assert_eq!(root, dir.path().join("attachments"));
+        // SQLite gives the path without links, and on macOS the temporary
+        // directory is behind one.
+        let real = dir.path().canonicalize().unwrap();
+        assert_eq!(root, real.join("attachments"));
 
         let mut tx = pool.begin().await.unwrap();
         store(&mut tx, &root, message_id, &attachments)

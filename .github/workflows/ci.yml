@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - run: cargo test --workspace --lib --bins --tests --locked
+      - run: cargo test --workspace --lib --bins --tests --locked --no-fail-fast
       - run: cargo test --workspace --doc --locked
 
   mail-server:
