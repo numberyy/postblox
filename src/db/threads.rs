@@ -1,236 +1,229 @@
-//! CRUD for the `threads` table.
+//! The `threads` table and the Message-IDs that tie messages together.
 //!
-//! A thread groups messages that share an `external_id` per account
-//! (or are stitched together by [`crate::mail::threading`]). Each row
-//! tracks `last_message_at` and `message_count` so list views can
-//! sort and badge without a join. `(account_id, external_id)` is
-//! unique; inserts collide on that constraint. All access is via the
-//! daemon's shared [`SqlitePool`].
+//! `thread_links` maps every Message-ID that a thread contains or refers
+//! to. A message joins the thread that any of its own IDs points to, and it
+//! joins two threads into one when its IDs point to both. The result does
+//! not depend on the order in which messages arrive.
 
-use chrono::{DateTime, Utc};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqliteExecutor, Transaction};
 
 use crate::db::DbError;
-use crate::models::{AccountId, Thread, ThreadId};
+use crate::models::{AccountId, ThreadId};
 
-const SELECT: &str = "\
-    id, account_id, external_id, subject, last_message_at, message_count, created_at";
-
-/// Insert a thread row and return the persisted record.
+/// Start an empty thread.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the insert fails — typically a `UNIQUE`
-/// violation on `(account_id, external_id)` or a FK violation when
-/// `account_id` is unknown, but also any other SQLite error.
+/// Returns [`DbError::Sqlx`] if the insert fails, for example for an
+/// unknown account.
 pub async fn create(
-    pool: &SqlitePool,
+    executor: impl SqliteExecutor<'_>,
     account_id: AccountId,
-    external_id: Option<&str>,
     subject: Option<&str>,
-) -> Result<Thread, DbError> {
+) -> Result<ThreadId, DbError> {
     let id = ThreadId::new();
-    let q = format!(
-        "INSERT INTO threads (id, account_id, external_id, subject) \
-         VALUES (?,?,?,?) RETURNING {SELECT}"
-    );
-    Ok(sqlx::query_as(&q)
+    sqlx::query("INSERT INTO threads (id, account_id, subject) VALUES (?,?,?)")
         .bind(id)
         .bind(account_id)
-        .bind(external_id)
         .bind(subject)
-        .fetch_one(pool)
-        .await?)
+        .execute(executor)
+        .await?;
+    Ok(id)
 }
 
-/// Look up a thread by `(account_id, external_id)`; `Ok(None)` if missing.
+/// Find the thread for a message with these Message-IDs, or start one with
+/// `subject`.
+///
+/// `message_ids` is the ID of the message and every ID that it refers to.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
-/// row is reported as `Ok(None)`, not an error.
-pub async fn get_by_external_id(
-    pool: &SqlitePool,
+/// Returns [`DbError::Sqlx`] if a query fails.
+pub async fn assign(
+    tx: &mut Transaction<'_, Sqlite>,
     account_id: AccountId,
-    external_id: &str,
-) -> Result<Option<Thread>, DbError> {
-    let q = format!("SELECT {SELECT} FROM threads WHERE account_id = ? AND external_id = ?");
-    Ok(sqlx::query_as(&q)
+    message_ids: &[&str],
+    subject: Option<&str>,
+) -> Result<ThreadId, DbError> {
+    let mut found: Vec<ThreadId> = Vec::new();
+    for message_id in message_ids {
+        let thread: Option<ThreadId> = sqlx::query_scalar(
+            "SELECT thread_id FROM thread_links WHERE account_id = ? AND message_id_header = ?",
+        )
         .bind(account_id)
-        .bind(external_id)
-        .fetch_optional(pool)
-        .await?)
-}
+        .bind(message_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(thread) = thread.filter(|thread| !found.contains(thread)) {
+            found.push(thread);
+        }
+    }
 
-/// Recent threads for an account, newest first. Used by sidebar/list views
-/// and by the in-Rust thread-matcher.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails.
-pub async fn list_recent(
-    pool: &SqlitePool,
-    account_id: AccountId,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<Thread>, DbError> {
-    let q = format!(
-        "SELECT {SELECT} FROM threads WHERE account_id = ? \
-         ORDER BY last_message_at DESC NULLS LAST, created_at DESC \
-         LIMIT ? OFFSET ?"
-    );
-    Ok(sqlx::query_as(&q)
+    let thread = match found.split_first() {
+        Some((first, others)) => {
+            for other in others {
+                merge(tx, *other, *first).await?;
+            }
+            *first
+        }
+        None => create(&mut **tx, account_id, subject).await?,
+    };
+
+    for message_id in message_ids {
+        sqlx::query(
+            "INSERT OR IGNORE INTO thread_links (account_id, message_id_header, thread_id) \
+             VALUES (?,?,?)",
+        )
         .bind(account_id)
-        .bind(limit.clamp(1, 500))
-        .bind(offset.max(0))
-        .fetch_all(pool)
-        .await?)
+        .bind(message_id)
+        .bind(thread)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(thread)
 }
 
-/// Recompute the thread's `message_count` and `last_message_at` from its
-/// messages. Cheap because messages are indexed by thread_id.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id is a
-/// silent no-op (rows_affected = 0), not an error.
-pub async fn refresh_aggregates(pool: &SqlitePool, id: ThreadId) -> Result<(), DbError> {
-    sqlx::query(
-        "UPDATE threads SET \
-         message_count = (SELECT count(*) FROM messages WHERE thread_id = ?), \
-         last_message_at = (SELECT max(internal_date) FROM messages WHERE thread_id = ?) \
-         WHERE id = ?",
-    )
-    .bind(id)
-    .bind(id)
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Advance `last_message_at` to `when` only if `when` is strictly newer
-/// than the current value (or the column is `NULL`). Older timestamps
-/// are ignored, so retries during catch-up sync are safe.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id, or a
-/// `when` that is not strictly newer, is a silent no-op (rows_affected
-/// = 0), not an error.
-pub async fn touch_last_message_at(
-    pool: &SqlitePool,
-    id: ThreadId,
-    when: DateTime<Utc>,
+async fn merge(
+    tx: &mut Transaction<'_, Sqlite>,
+    from: ThreadId,
+    into: ThreadId,
 ) -> Result<(), DbError> {
-    sqlx::query(
-        "UPDATE threads SET last_message_at = ? \
-         WHERE id = ? AND (last_message_at IS NULL OR last_message_at < ?)",
-    )
-    .bind(when)
-    .bind(id)
-    .bind(when)
-    .execute(pool)
-    .await?;
+    for statement in [
+        "UPDATE messages SET thread_id = ? WHERE thread_id = ?",
+        "UPDATE thread_links SET thread_id = ? WHERE thread_id = ?",
+    ] {
+        sqlx::query(statement)
+            .bind(into)
+            .bind(from)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM threads WHERE id = ?")
+        .bind(from)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
+}
+
+/// Update count and date of these threads from their messages, and delete
+/// the threads that have none.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if a query fails.
+pub async fn refresh(tx: &mut Transaction<'_, Sqlite>, ids: &[ThreadId]) -> Result<(), DbError> {
+    for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
+        let mut update: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "UPDATE threads SET \
+             message_count = (SELECT count(*) FROM messages WHERE thread_id = threads.id), \
+             last_message_at = \
+             (SELECT max(internal_date) FROM messages WHERE thread_id = threads.id) \
+             WHERE id IN ",
+        );
+        push_ids(&mut update, chunk);
+        update.build().execute(&mut **tx).await?;
+
+        let mut delete: QueryBuilder<Sqlite> =
+            QueryBuilder::new("DELETE FROM threads WHERE message_count = 0 AND id IN ");
+        push_ids(&mut delete, chunk);
+        delete.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+const MAX_IDS_PER_QUERY: usize = 500;
+
+fn push_ids(query: &mut QueryBuilder<Sqlite>, ids: &[ThreadId]) {
+    query.push("(");
+    let mut list = query.separated(",");
+    for id in ids {
+        list.push_bind(*id);
+    }
+    query.push(")");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+    use sqlx::SqlitePool;
 
-    async fn account(pool: &SqlitePool) -> AccountId {
-        crate::db::accounts::create(
-            pool,
-            &crate::db::accounts::NewAccount {
-                email: format!("u-{}@x.com", Uuid::new_v4()),
-                display_name: None,
-                auth_kind: crate::models::AuthKind::Password,
-                imap_host: "i".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
-        )
-        .await
-        .unwrap()
-        .id
+    use crate::db::{test_account, test_pool};
+
+    async fn count(pool: &SqlitePool) -> i64 {
+        let count = sqlx::query_scalar("SELECT count(*) FROM threads");
+        count.fetch_one(pool).await.unwrap()
     }
 
-    #[tokio::test]
-    async fn test_get_by_external_id() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let t = create(&pool, a, Some("ext-7"), None).await.unwrap();
-        let got = get_by_external_id(&pool, a, "ext-7")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.id, t.id);
-        assert!(get_by_external_id(&pool, a, "missing")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn test_unique_external_id_per_account() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        create(&pool, a, Some("dup"), None).await.unwrap();
-        let err = create(&pool, a, Some("dup"), None).await.unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("unique"));
-    }
-
-    #[tokio::test]
-    async fn test_external_id_distinct_per_account() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let b = account(&pool).await;
-        create(&pool, a, Some("ext"), None).await.unwrap();
-        create(&pool, b, Some("ext"), None).await.unwrap(); // ok, different account
-    }
-
-    #[tokio::test]
-    async fn test_touch_last_message_at_only_advances() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        let t = create(&pool, a, Some("touch"), None).await.unwrap();
-        let now = Utc::now();
-        touch_last_message_at(&pool, t.id, now).await.unwrap();
-        let got = get_by_external_id(&pool, a, "touch")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.last_message_at.unwrap().timestamp(), now.timestamp());
-
-        // Earlier timestamp must not overwrite.
-        touch_last_message_at(&pool, t.id, now - chrono::Duration::days(1))
+    async fn assign_one(pool: &SqlitePool, account: AccountId, ids: &[&str]) -> ThreadId {
+        let mut tx = pool.begin().await.unwrap();
+        let thread = assign(&mut tx, account, ids, Some("subject"))
             .await
             .unwrap();
-        let got = get_by_external_id(&pool, a, "touch")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.last_message_at.unwrap().timestamp(), now.timestamp());
+        tx.commit().await.unwrap();
+        thread
     }
 
     #[tokio::test]
-    async fn test_list_recent_clamps_limit_and_offset() {
-        let pool = crate::db::test_pool().await;
-        let a = account(&pool).await;
-        for i in 0..3 {
-            create(&pool, a, Some(&format!("e{i}")), None)
-                .await
-                .unwrap();
-        }
-        let listed = list_recent(&pool, a, -1, -5).await.unwrap();
-        assert!(!listed.is_empty()); // -1 clamped to 1
-        let none = list_recent(&pool, a, 10, 100).await.unwrap();
-        assert!(none.is_empty());
+    async fn test_assign_reply_joins_the_thread_of_its_parent() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let parent = assign_one(&pool, account, &["<1@x>"]).await;
+        assert_eq!(
+            assign_one(&pool, account, &["<2@x>", "<1@x>"]).await,
+            parent
+        );
+        assert_ne!(assign_one(&pool, account, &["<3@x>"]).await, parent);
+    }
+
+    #[tokio::test]
+    async fn test_assign_parent_that_arrives_after_its_reply_joins_the_reply() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let reply = assign_one(&pool, account, &["<2@x>", "<1@x>"]).await;
+        assert_eq!(assign_one(&pool, account, &["<1@x>"]).await, reply);
+    }
+
+    #[tokio::test]
+    async fn test_assign_message_that_refers_to_two_threads_merges_them() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let first = assign_one(&pool, account, &["<1@x>"]).await;
+        let second = assign_one(&pool, account, &["<2@x>"]).await;
+        assert_ne!(first, second);
+
+        let joined = assign_one(&pool, account, &["<3@x>", "<1@x>", "<2@x>"]).await;
+
+        assert_eq!(joined, first);
+        assert_eq!(assign_one(&pool, account, &["<2@x>"]).await, first);
+        assert_eq!(count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_assign_without_ids_starts_a_thread_each_time() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let first = assign_one(&pool, account, &[]).await;
+        assert_ne!(assign_one(&pool, account, &[]).await, first);
+    }
+
+    #[tokio::test]
+    async fn test_assign_same_id_in_two_accounts_stays_apart() {
+        let pool = test_pool().await;
+        let first = test_account(&pool).await;
+        let second = test_account(&pool).await;
+        let thread = assign_one(&pool, first, &["<1@x>"]).await;
+        assert_ne!(assign_one(&pool, second, &["<1@x>"]).await, thread);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_deletes_threads_without_messages() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let thread = assign_one(&pool, account, &["<1@x>"]).await;
+        let mut tx = pool.begin().await.unwrap();
+        refresh(&mut tx, &[thread]).await.unwrap();
+        refresh(&mut tx, &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(count(&pool).await, 0);
     }
 }

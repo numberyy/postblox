@@ -1,70 +1,51 @@
-//! Local-first email TUI and MCP bridge for AI agents.
+//! Email for you and your coding agents.
 //!
-//! `postblox` is a single-user, single-machine email client built around a
-//! background daemon (`postbloxd`) that owns the SQLite database, the IMAP
-//! IDLE workers, and the SMTP submission path. Two clients talk to it over
-//! the same Unix socket: a [`ratatui`]-based TUI and an MCP bridge
-//! (`postblox-mcp`) that exposes a JSON-RPC stdio API for AI agents.
+//! One background process, the [`daemon`], has the accounts, the passwords, the
+//! SQLite database and the connections to the mail servers. The mail program
+//! ([`tui`]), the command line and the [`mcp`] server are its clients. They send
+//! requests ([`ops`]) over a Unix socket ([`ipc`]).
 //!
-//! The crate is built on Tokio, SQLite (with FTS5) via `sqlx`, and
-//! length-prefixed JSON frames over a Unix-domain socket. There is no
-//! network listener, no HTTP service, and no shared service — the daemon is
-//! the only component that touches the database or the upstream IMAP/SMTP
-//! servers.
+//! A client opens its session as the person or as an agent
+//! ([`Role`](ops::Role)). The daemon checks the rules for every request of an
+//! agent, so each client has the same limits.
 //!
-//! # Crate layout
+//! The way of a message:
 //!
-//! - [`mail`] — framework-free MIME parsing, reply extraction, threading,
-//!   and message building provided by `postblox-mail` and re-exported as
-//!   `postblox::mail`.
-//! - [`db`] — SQLite layer split per entity (accounts, folders, threads,
-//!   messages, attachments, drafts, MCP state, audit log, search).
-//! - [`daemon`] — `DaemonDispatcher` mapping IPC op strings to db calls
-//!   and publishing events on the hub.
-//! - [`ipc`] — Unix-socket IPC: wire codec, protocol types, hub, server,
-//!   and client.
-//! - [`mcp`] — MCP bridge: JSON-RPC protocol, tool schemas, approval gates,
-//!   and notification forwarding.
-//! - [`sync`] — IMAP IDLE worker manager and reconciler, one worker per
-//!   account.
-//! - [`tui`] — `ratatui` TUI client that talks to the daemon over the
-//!   socket.
-//! - [`oauth`] — Google OAuth2 auth-URL / code-exchange / refresh and
-//!   XOAUTH2 helpers.
-//! - [`prelude`] — small re-export module of the most-used IDs, error
-//!   types, and IPC surface (`use postblox::prelude::*;`).
-//! - [`secrets`] — `SecretStore` trait with OS-keyring (default) and
-//!   AES-GCM file backends.
-//! - [`imap`] / [`smtp`] — IMAP client and SMTP submission.
-//! - [`models`] — domain types shared across modules.
+//! 1. [`sync`] gets it over [`imap`] and gives it to [`mail`], which makes clean
+//!    text of it.
+//! 2. [`db`] stores it, and [`ipc::Hub`] tells the clients.
+//! 3. A draft goes to [`smtp`] after the person sent it or approved it.
 //!
-//! # Stability
-//!
-//! `postblox` is a 0.x crate. The Unix-socket IPC wire format and the MCP
-//! stdio JSON-RPC protocol are stabilizing but not yet semver-stable;
-//! breaking changes are still possible between minor releases. Entity
-//! identifiers are UUIDs serialized as strings.
+//! This crate is the inside of the program `postblox`. It has no stable
+//! interface.
 
 #![deny(clippy::correctness)]
 #![warn(clippy::suspicious, clippy::style, clippy::complexity, clippy::perf)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
+// The documentation is for people who work on postblox.
+#![allow(rustdoc::private_intra_doc_links)]
 
 pub mod attachments;
 pub mod auth;
 pub mod config;
 pub mod daemon;
 pub mod db;
+pub mod guard;
 pub mod imap;
 pub mod ipc;
 pub use postblox_mail as mail;
+pub mod launch;
 pub mod mcp;
 pub mod models;
+pub mod net;
 pub mod oauth;
-pub mod prelude;
+pub mod ops;
+pub mod paths;
+pub mod providers;
 pub mod secrets;
 pub mod smtp;
 pub mod sync;
-/// `ratatui` TUI client that talks to the daemon over the Unix socket.
+pub mod tools;
 pub mod tui;

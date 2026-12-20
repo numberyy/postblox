@@ -1,45 +1,23 @@
-# postblox — local-first email TUI + MCP bridge.
+# Settings of postblox. Copy this file to ~/.config/postblox/postblox.toml and
+# remove "#: " in front of the settings that you want to change.
 #
-# Only the sections below are currently read by the daemon.
+# Accounts are not in this file. Add them with: postblox account add
 
-# Where postblox stores its SQLite DB and attachments.
-# Defaults to $XDG_DATA_HOME/postblox.
-# data_dir = "~/.local/share/postblox"
+# Where passwords are kept. The default is the keyring of the operating system.
+# On a computer without one, use an encrypted file.
+#: [secrets]
+#: backend = "file"
+#: passphrase = "change me"
+#: path = "/home/me/.local/share/postblox/secrets.bin"
 
-# [tui]
-# # Startup theme for the TUI. Valid values: "light", "dark",
-# # "high-contrast" (alias: "hc"). Runtime `:theme <name>` overrides
-# # this in-memory only — changes are not written back to disk.
-# theme = "dark"
+# Colors: dark, light or high-contrast.
+#: [tui]
+#: theme = "dark"
 
-# [secrets]
-# # Default: store account secrets in the OS keyring.
-# backend = "keyring"
-#
-# # Alternative file-backed secret store (AES-256-GCM,
-# # Argon2id-derived key). Requires a non-empty passphrase.
-# # backend = "file"
-# # passphrase = "change me"
-# # Optional: override where the encrypted secrets file lives.
-# # Defaults to <data_dir>/secrets.bin.
-# # path = "~/.local/share/postblox/secrets.bin"
-
-# [[accounts]]
-# email     = "you@example.com"
-# imap_host = "imap.fastmail.com"
-# imap_port = 993
-# smtp_host = "smtp.fastmail.com"
-# smtp_port = 465
-# auth      = "password"   # or "oauth2_google"
-
-# [mcp.gates]
-# default = "require"          # auto_allow | require | deny
-#
-# [[mcp.gates.rule]]
-# tool   = "send"
-# to     = "*@myorg.com"
-# action = "auto_allow"
-#
-# [[mcp.gates.rule]]
-# tool   = "delete"
-# action = "deny"
+# Limits for agents. Rules for agents are set in the TUI.
+#: [agents]
+# Messages that agents can send in 24 hours without your approval, when a rule
+# allows it.
+#: sends_per_day = 20
+# Hide subject and text of a new sender from agents until you accept the sender.
+#: screen_new_senders = false

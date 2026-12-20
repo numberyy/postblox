@@ -1,261 +1,224 @@
-//! Client side of the IPC protocol.
-//!
-//! Used by the TUI, the MCP shim, and tests. Spawns a single reader
-//! task that demuxes inbound frames into:
-//! - per-`id` `oneshot::Sender<Response>` registered by [`Client::request`]
-//! - a single mpsc for [`Client::send_request`] / [`Client::next_response`]
-//! - a single mpsc for events
-//!
-//! Pipelining: `send_request` ships a frame and returns immediately;
-//! `next_response` pulls the next response off the mpsc.
+//! The client's side of the socket.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use super::hub::Topic;
-use super::protocol::{Event, Frame, Request, Response, RpcError};
-use super::wire::{read_frame, WireError, MAX_FRAME_BYTES};
+use super::protocol::{
+    encode, read_frame, Event, Request, Response, RpcError, ServerFrame, WireError,
+};
+use crate::ops::{Op, Role, Welcome};
 
-/// Error returned by [`Client`] operations.
+/// Events that wait for a slow reader.
+const MAX_WAITING_EVENTS: usize = 256;
+
+/// Frames that wait for the socket.
+const MAX_WAITING_FRAMES: usize = 64;
+
+/// Why a call failed.
 #[derive(Debug, Error)]
 pub enum ClientError {
-    /// Underlying socket I/O failed.
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    /// Wire-frame codec rejected a frame (oversized or malformed).
-    #[error("wire: {0}")]
-    Wire(#[from] WireError),
-    /// JSON encode/decode failed.
-    #[error("json: {0}")]
-    Json(#[from] serde_json::Error),
-    /// Reader task exited or the daemon closed the connection.
-    #[error("connection closed")]
+    /// No daemon answers on the socket.
+    #[error("no daemon: {0}")]
+    NoDaemon(std::io::Error),
+    /// The daemon closed the connection.
+    #[error("the daemon closed the connection")]
     Closed,
-    /// Daemon's success response was missing an expected field.
-    #[error("rpc returned no data: {0}")]
-    EmptyResponse(String),
-    /// Daemon returned a structured RPC error.
-    #[error("server returned error: {code}: {message}")]
-    Server {
-        /// Machine-readable error code returned by the daemon.
-        code: String,
-        /// Human-readable error message returned by the daemon.
-        message: String,
-    },
+    /// The daemon answered with an error.
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    /// The request or the answer can not be read. The daemon may have
+    /// another version.
+    #[error("protocol: {0}")]
+    Wire(#[from] WireError),
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
+/// `None` after the connection closed.
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Response>>>>>;
 
-/// Client handle for talking to the daemon over a Unix-domain socket.
-pub struct Client {
-    writer: OwnedWriteHalf,
+/// A connection to the daemon. Clones share it, and calls can run at the
+/// same time. It closes with the last clone.
+#[derive(Debug, Clone)]
+pub struct Client(Arc<Connection>);
+
+#[derive(Debug)]
+struct Connection {
+    frames: mpsc::Sender<Vec<u8>>,
+    pending: Pending,
     next_id: AtomicU64,
-    pending: PendingMap,
-    responses_rx: mpsc::Receiver<Response>,
-    events_rx: mpsc::Receiver<Event>,
-    reader_task: Option<JoinHandle<()>>,
+    tasks: [AbortHandle; 2],
+    daemon_version: String,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 impl Client {
-    /// Connect to the daemon socket at `path`.
+    /// Connect and say who is calling. The receiver gets the events of
+    /// [`Client::subscribe`] and ends with the connection.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Io`] if the `connect(2)` call fails (no
-    /// daemon listening, permission denied, broken socket file). All
-    /// other variants only fire after the connection is established.
-    pub async fn connect(path: &Path) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(path).await?;
-        let (mut reader, writer) = stream.into_split();
-        let (events_tx, events_rx) = mpsc::channel(256);
-        let (responses_tx, responses_rx) = mpsc::channel(256);
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_for_task = pending.clone();
+    /// Returns [`ClientError::NoDaemon`] when nobody answers on the socket.
+    pub async fn connect(
+        path: &Path,
+        role: Role,
+        name: &str,
+    ) -> Result<(Self, mpsc::Receiver<Event>), ClientError> {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(ClientError::NoDaemon)?;
+        let (mut reader, mut writer) = stream.into_split();
+        let (frames, mut waiting) = mpsc::channel::<Vec<u8>>(MAX_WAITING_FRAMES);
+        let (event_sender, events) = mpsc::channel(MAX_WAITING_EVENTS);
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
 
-        let reader_task = tokio::spawn(async move {
+        let write = tokio::spawn(async move {
+            while let Some(frame) = waiting.recv().await {
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let answers = pending.clone();
+        let read = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let mut is_behind = false;
             loop {
-                let frame: Frame = match read_frame(&mut reader).await {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
-                match frame {
-                    Frame::Response(r) => {
-                        let waker = {
-                            let mut map = pending_for_task.lock().await;
-                            map.remove(&r.id)
-                        };
-                        match waker {
-                            Some(tx) => {
-                                // best-effort: the caller's request future may have been dropped before the response arrived.
-                                let _ = tx.send(r);
-                            }
-                            None => {
-                                if responses_tx.send(r).await.is_err() {
-                                    break;
-                                }
-                            }
+                match read_frame(&mut reader, &mut buffer).await {
+                    Ok(ServerFrame::Response(response)) => {
+                        let waiting = lock(&answers)
+                            .as_mut()
+                            .and_then(|map| map.remove(&response.id));
+                        if let Some(waiting) = waiting {
+                            // An error means that the caller gave up.
+                            let _ = waiting.send(response);
                         }
                     }
-                    Frame::Event(e) => {
-                        if events_tx.send(e).await.is_err() {
-                            break;
-                        }
+                    Ok(ServerFrame::Event(event)) => {
+                        let event = if is_behind { lagged() } else { event };
+                        is_behind = matches!(
+                            event_sender.try_send(event),
+                            Err(mpsc::error::TrySendError::Full(_))
+                        );
                     }
-                    Frame::Request(_) => {
-                        tracing::warn!("received request frame on client side; ignoring");
+                    Err(error) => {
+                        if !error.is_closed() {
+                            tracing::warn!(%error, "connection to the daemon failed");
+                        }
+                        break;
                     }
                 }
             }
-            // Connection closed: drop pending senders so awaiters wake.
-            let mut map = pending_for_task.lock().await;
-            map.clear();
+            lock(&answers).take();
         });
 
-        Ok(Self {
-            writer,
-            next_id: AtomicU64::new(1),
+        let mut connection = Connection {
+            frames,
             pending,
-            responses_rx,
-            events_rx,
-            reader_task: Some(reader_task),
-        })
-    }
-
-    /// Send a request, then await the matching response. Concurrent
-    /// `request` calls on the same client are fine — each gets its own
-    /// oneshot keyed by id.
-    ///
-    /// # Errors
-    ///
-    /// Returns:
-    /// - [`ClientError::Json`] if `args` (combined with op metadata)
-    ///   cannot be serialised.
-    /// - [`ClientError::Wire`] if the encoded frame exceeds
-    ///   [`crate::ipc::wire::MAX_FRAME_BYTES`].
-    /// - [`ClientError::Io`] if the socket write fails.
-    /// - [`ClientError::Closed`] if the reader task exits before the
-    ///   matching response arrives (typically the daemon disconnected).
-    pub async fn request(&mut self, op: &str, args: Value) -> Result<Response, ClientError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().await;
-            map.insert(id, tx);
-        }
-        let req = Request {
-            id,
-            op: op.into(),
-            args,
+            next_id: AtomicU64::new(1),
+            tasks: [write.abort_handle(), read.abort_handle()],
+            daemon_version: String::new(),
         };
-        if let Err(e) = self.write_frame(&req).await {
-            self.pending.lock().await.remove(&id);
-            return Err(e);
-        }
-        rx.await.map_err(|_| ClientError::Closed)
-    }
-
-    /// Pipeline-style: ship the request without awaiting. The matching
-    /// response will arrive on [`Client::next_response`] in arbitrary
-    /// order. Returns the request id.
-    ///
-    /// # Errors
-    ///
-    /// Returns:
-    /// - [`ClientError::Json`] if `args` cannot be serialised.
-    /// - [`ClientError::Wire`] if the encoded frame exceeds
-    ///   [`crate::ipc::wire::MAX_FRAME_BYTES`].
-    /// - [`ClientError::Io`] if the socket write fails.
-    pub async fn send_request(&mut self, op: &str, args: Value) -> Result<u64, ClientError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = Request {
-            id,
-            op: op.into(),
-            args,
-        };
-        self.write_frame(&req).await?;
-        Ok(id)
-    }
-
-    /// Pull the next response that wasn't claimed by a `request` call.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Closed`] if the reader task exited (the
-    /// daemon disconnected, the wire decoded badly, or the connection
-    /// was dropped).
-    pub async fn next_response(&mut self) -> Result<Response, ClientError> {
-        self.responses_rx.recv().await.ok_or(ClientError::Closed)
-    }
-
-    /// Subscribe to a topic. Returns the daemon-allocated `sub_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns:
-    /// - Any error from [`Client::request`] (`Io`, `Wire`, `Json`, or
-    ///   `Closed`) for the underlying RPC.
-    /// - [`ClientError::Server`] if the daemon rejects the subscribe
-    ///   (e.g. unknown topic, per-connection subscription cap reached).
-    /// - [`ClientError::EmptyResponse`] if the daemon's success
-    ///   response omits the `sub_id` field — should never happen
-    ///   against a current daemon.
-    pub async fn subscribe(&mut self, topic: Topic) -> Result<u64, ClientError> {
-        let resp = self
-            .request("subscribe", json!({"topic": topic.as_str()}))
+        let welcome: Welcome = connection
+            .call(&Op::SessionOpen {
+                role,
+                name: name.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            })
             .await?;
-        if !resp.ok {
-            let err = resp.error.unwrap_or_else(|| RpcError {
-                code: "unknown".into(),
-                message: "subscribe failed".into(),
-            });
-            return Err(ClientError::Server {
-                code: err.code,
-                message: err.message,
-            });
-        }
-        resp.data
-            .get("sub_id")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ClientError::EmptyResponse("subscribe missing sub_id".into()))
+        connection.daemon_version = welcome.version;
+        Ok((Self(Arc::new(connection)), events))
     }
 
-    /// Pull the next event off the inbound queue.
+    /// Whether the daemon is still there.
+    pub fn is_open(&self) -> bool {
+        lock(&self.0.pending).is_some()
+    }
+
+    /// Version of the daemon, when it is not the version of this client.
+    pub fn other_version(&self) -> Option<&str> {
+        let version = self.0.daemon_version.as_str();
+        (version != env!("CARGO_PKG_VERSION")).then_some(version)
+    }
+
+    /// Run an operation and read its answer.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Closed`] if the reader task exited (the
-    /// daemon disconnected or the wire decoded badly).
-    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
-        self.events_rx.recv().await.ok_or(ClientError::Closed)
+    /// Returns [`ClientError::Rpc`] when the daemon refuses, and
+    /// [`ClientError::Closed`] when the connection ends first.
+    pub async fn call<T: DeserializeOwned>(&self, op: &Op) -> Result<T, ClientError> {
+        self.0.call(op).await
     }
 
-    async fn write_frame<T: serde::Serialize>(&mut self, value: &T) -> Result<(), ClientError> {
-        let payload = serde_json::to_vec(value)?;
-        if payload.len() > MAX_FRAME_BYTES {
-            return Err(ClientError::Wire(WireError::FrameTooLarge(payload.len())));
-        }
-        let len = (payload.len() as u32).to_be_bytes();
-        self.writer.write_all(&len).await?;
-        self.writer.write_all(&payload).await?;
-        self.writer.flush().await?;
-        Ok(())
+    /// Hear about `topics` through the receiver of [`Client::connect`].
+    /// Works once for each connection.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Client::call`].
+    pub async fn subscribe(&self, topics: &[Topic]) -> Result<(), ClientError> {
+        let request = json!({"op": "subscribe", "args": {"topics": topics}});
+        self.0.request(request).await.map(drop)
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        if let Some(handle) = self.reader_task.take() {
-            handle.abort();
+impl Connection {
+    async fn call<T: DeserializeOwned>(&self, op: &Op) -> Result<T, ClientError> {
+        let op = serde_json::to_value(op).map_err(WireError::from)?;
+        let data = self.request(op).await?;
+        Ok(serde_json::from_value(data).map_err(WireError::from)?)
+    }
+
+    async fn request(&self, mut op: Value) -> Result<Value, ClientError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = encode(&Request {
+            id,
+            op: serde_json::from_value(op["op"].take()).map_err(WireError::from)?,
+            args: op["args"].take(),
+        })?;
+        let (sender, answer) = oneshot::channel();
+        match lock(&self.pending).as_mut() {
+            Some(pending) => pending.insert(id, sender),
+            None => return Err(ClientError::Closed),
+        };
+        self.frames
+            .send(frame)
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        let response = answer.await.map_err(|_| ClientError::Closed)?;
+        match response.error {
+            Some(error) => Err(error.into()),
+            None => Ok(response.data),
         }
     }
+}
+
+fn lagged() -> Event {
+    Event {
+        topic: Topic::Lagged,
+        data: Value::Null,
+    }
+}
+
+fn lock(
+    pending: &Pending,
+) -> std::sync::MutexGuard<'_, Option<HashMap<u64, oneshot::Sender<Response>>>> {
+    pending.lock().expect("BUG: a map operation panicked")
 }

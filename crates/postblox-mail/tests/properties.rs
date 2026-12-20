@@ -1,7 +1,6 @@
-use postblox_mail::builder::{build_mime_full, MimeAttachment, MimeBuildOptions, ReplyHeaders};
-use postblox_mail::parser::{parse_with_options, ParseOptions};
+use postblox_mail::builder::{build, MimeAttachment, OutgoingMessage};
+use postblox_mail::parser::{parse, ParseError};
 use postblox_mail::reply_extract::extract_reply;
-use postblox_mail::threading::normalize_subject;
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
 
@@ -13,23 +12,30 @@ fn reply_text() -> impl Strategy<Value = String> {
     prop::collection::vec(printable_line(), 0..8).prop_map(|lines| lines.join("\r\n"))
 }
 
-fn subject_with_prefixes() -> impl Strategy<Value = String> {
-    (
-        prop::collection::vec(
-            prop_oneof![Just("Re:"), Just("RE:"), Just("Fwd:"), Just("FW:")],
-            0..6,
-        ),
-        "[A-Za-z0-9 .,!?_-]{0,64}",
-    )
-        .prop_map(|(prefixes, subject)| {
-            let mut value = String::new();
-            for prefix in prefixes {
-                value.push_str(prefix);
-                value.push(' ');
-            }
-            value.push_str(&subject);
-            value
-        })
+/// Pieces of mail and noise, so that the parser gets past the first line.
+fn damaged_mail() -> impl Strategy<Value = Vec<u8>> {
+    let known = prop::sample::select(vec![
+        "From: a@x.example\r\n",
+        "Subject: =?utf-8?B?w6k",
+        "Subject: =?iso-2022-jp?Q?=1B$B",
+        "Content-Type: multipart/mixed; boundary=b\r\n",
+        "Content-Type: text/html; charset=utf-16\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "Content-Disposition: attachment; filename*0*=utf-8''%e9",
+        "References: <a@b <c@d>\r\n",
+        "\r\n\r\n",
+        "--b\r\n",
+        "--b--",
+        "<style><div hidden>a</div><table><td>é<br><a href=\"",
+        "&#x110000;&nbsp;<!-- <script>",
+        "=E9=\r\n=",
+    ])
+    .prop_map(|text| text.as_bytes().to_vec());
+    let noise = prop::collection::vec(any::<u8>(), 0..24);
+    prop::collection::vec(prop_oneof![3 => known, 1 => noise], 0..24)
+        .prop_map(|pieces| pieces.concat())
 }
 
 proptest! {
@@ -39,10 +45,10 @@ proptest! {
     })]
 
     #[test]
-    fn normalize_subject_is_idempotent(subject in subject_with_prefixes()) {
-        let once = normalize_subject(&subject).into_owned();
-        let twice = normalize_subject(&once).into_owned();
-        prop_assert_eq!(once, twice);
+    fn parse_reads_damaged_mail_without_a_panic(raw in damaged_mail()) {
+        if let Err(error) = parse(&raw) {
+            prop_assert!(matches!(error, ParseError::Empty), "{}", error);
+        }
     }
 
     #[test]
@@ -57,8 +63,8 @@ proptest! {
 
     #[test]
     fn build_then_parse_mime_preserves_attachment(
-        subject in "[A-Za-z0-9][A-Za-z0-9.,!?_-]{0,47}",
-        body in "[A-Za-z0-9][A-Za-z0-9 .,!?_@<>-]{0,95}",
+        subject in "[A-Za-z0-9é][A-Za-z0-9.,!?_é-]{0,90}",
+        body in "[A-Za-z0-9é.][A-Za-z0-9 .,!?_@<>é=-]{0,200}",
         filename in "[a-z]{1,16}\\.bin",
         data in prop::collection::vec(any::<u8>(), 1..128),
     ) {
@@ -67,21 +73,18 @@ proptest! {
             filename: filename.clone(),
             content_type: "application/octet-stream".into(),
             data: data.clone(),
-            content_id: None,
         };
-        let raw = build_mime_full(MimeBuildOptions {
+        let raw = build(&OutgoingMessage {
             from: "alice@example.com",
             to: &to,
-            cc: &[],
             subject: &subject,
-            text_body: Some(&body),
-            html_body: None,
-            message_id: "<prop@example.com>",
+            text: &body,
+            message_id: "prop@example.com",
             attachments: &[attachment],
-            reply: ReplyHeaders::default(),
+            ..OutgoingMessage::default()
         });
 
-        let parsed = parse_with_options(&raw, ParseOptions::without_raw_headers())?;
+        let parsed = parse(&raw)?;
 
         prop_assert_eq!(parsed.from, "alice@example.com");
         prop_assert_eq!(parsed.to, to);

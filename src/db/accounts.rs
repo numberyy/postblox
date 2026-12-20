@@ -1,23 +1,16 @@
-//! CRUD for the `accounts` table.
-//!
-//! One row per configured mailbox: IMAP/SMTP endpoints, auth kind,
-//! sync status, and the keyring `secret_ref` that points at the
-//! [`crate::secrets::SecretStore`] entry. All functions take a shared
-//! [`SqlitePool`] (the daemon owns the only pool — see CLAUDE.md's
-//! "no module creates its own DB connection" rule) and return
-//! [`crate::models::Account`] rows. Errors funnel through
-//! [`DbError::Sqlx`].
+//! The `accounts` table: servers, kind of sign-in, and state of the sync.
+//! Passwords are in the [`SecretStore`](crate::secrets::SecretStore).
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::db::DbError;
-use crate::models::{Account, AccountId, AuthKind, SyncStatus};
+use crate::models::{Account, AccountId, AuthKind, SyncStatus, TransportSecurity};
 
 /// Input record for [`create`]: every column needed to insert a new
 /// row into the `accounts` table.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAccount {
     /// Primary email address used as the account's login identity.
     pub email: String,
@@ -29,22 +22,33 @@ pub struct NewAccount {
     pub imap_host: String,
     /// IMAP server port.
     pub imap_port: i64,
-    /// Whether IMAP uses implicit TLS on connect.
-    pub imap_use_tls: bool,
+    /// How the IMAP connection is protected.
+    pub imap_security: TransportSecurity,
     /// SMTP submission server hostname.
     pub smtp_host: String,
     /// SMTP submission server port.
     pub smtp_port: i64,
-    /// Whether SMTP uses implicit TLS on connect.
-    pub smtp_use_tls: bool,
-    /// Whether SMTP issues `STARTTLS` after connect.
-    pub smtp_starttls: bool,
+    /// How the SMTP connection is protected.
+    pub smtp_security: TransportSecurity,
+    /// SHA-256 fingerprint of the only certificate to accept, if any.
+    #[serde(default)]
+    pub tls_fingerprint: Option<String>,
+    /// Login name, when it is not the email address.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Whether the provider files sent mail by itself.
+    #[serde(default)]
+    pub server_saves_sent: bool,
 }
 
-const SELECT: &str = "\
-    id, email, display_name, auth_kind, imap_host, imap_port, imap_use_tls, \
-    smtp_host, smtp_port, smtp_use_tls, smtp_starttls, secret_ref, last_synced_at, \
-    sync_status, sync_error, created_at, updated_at";
+macro_rules! cols {
+    () => {
+        "\
+    id, email, display_name, auth_kind, imap_host, imap_port, imap_security, \
+    smtp_host, smtp_port, smtp_security, tls_fingerprint, username, server_saves_sent, \
+    secret_ref, last_synced_at, sync_status, sync_error, created_at, updated_at"
+    };
+}
 
 /// Insert a new account row and return the persisted record.
 ///
@@ -55,24 +59,28 @@ const SELECT: &str = "\
 /// or IO error from the pool.
 pub async fn create(pool: &SqlitePool, new: &NewAccount) -> Result<Account, DbError> {
     let id = AccountId::new();
-    let q = format!(
+    let q = concat!(
         "INSERT INTO accounts \
-         (id, email, display_name, auth_kind, imap_host, imap_port, imap_use_tls, \
-          smtp_host, smtp_port, smtp_use_tls, smtp_starttls) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING {SELECT}"
+         (id, email, display_name, auth_kind, imap_host, imap_port, imap_security, \
+          smtp_host, smtp_port, smtp_security, tls_fingerprint, username, \
+          server_saves_sent) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ",
+        cols!()
     );
-    Ok(sqlx::query_as(&q)
+    Ok(sqlx::query_as(q)
         .bind(id)
         .bind(&new.email)
         .bind(&new.display_name)
         .bind(new.auth_kind)
         .bind(&new.imap_host)
         .bind(new.imap_port)
-        .bind(new.imap_use_tls)
+        .bind(new.imap_security)
         .bind(&new.smtp_host)
         .bind(new.smtp_port)
-        .bind(new.smtp_use_tls)
-        .bind(new.smtp_starttls)
+        .bind(new.smtp_security)
+        .bind(&new.tls_fingerprint)
+        .bind(&new.username)
+        .bind(new.server_saves_sent)
         .fetch_one(pool)
         .await?)
 }
@@ -83,8 +91,8 @@ pub async fn create(pool: &SqlitePool, new: &NewAccount) -> Result<Account, DbEr
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Account>, DbError> {
-    let q = format!("SELECT {SELECT} FROM accounts ORDER BY created_at");
-    Ok(sqlx::query_as(&q).fetch_all(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM accounts ORDER BY rowid");
+    Ok(sqlx::query_as(q).fetch_all(pool).await?)
 }
 
 /// Look up an account by id; `Ok(None)` if not present.
@@ -94,8 +102,8 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Account>, DbError> {
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: AccountId) -> Result<Option<Account>, DbError> {
-    let q = format!("SELECT {SELECT} FROM accounts WHERE id = ?");
-    Ok(sqlx::query_as(&q).bind(id).fetch_optional(pool).await?)
+    let q = concat!("SELECT ", cols!(), " FROM accounts WHERE id = ?");
+    Ok(sqlx::query_as(q).bind(id).fetch_optional(pool).await?)
 }
 
 /// Delete an account by id. Returns `true` if a row was removed.
@@ -112,16 +120,15 @@ pub async fn delete(pool: &SqlitePool, id: AccountId) -> Result<bool, DbError> {
     Ok(res.rows_affected() > 0)
 }
 
-/// Update the `secret_ref` pointer for an account. Pass `None` to clear.
+/// Store where the secret of an account is.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the update fails. A missing id is a
-/// silent no-op (rows_affected = 0), not an error.
+/// Returns [`DbError::Sqlx`] if the update fails.
 pub async fn set_secret_ref(
     pool: &SqlitePool,
     id: AccountId,
-    secret_ref: Option<&str>,
+    secret_ref: &str,
 ) -> Result<(), DbError> {
     sqlx::query(
         "UPDATE accounts SET secret_ref = ?, \
@@ -174,11 +181,13 @@ mod tests {
             auth_kind: AuthKind::Password,
             imap_host: "imap.example.com".into(),
             imap_port: 993,
-            imap_use_tls: true,
+            imap_security: TransportSecurity::Tls,
             smtp_host: "smtp.example.com".into(),
             smtp_port: 465,
-            smtp_use_tls: true,
-            smtp_starttls: false,
+            smtp_security: TransportSecurity::Tls,
+            tls_fingerprint: None,
+            username: None,
+            server_saves_sent: false,
         }
     }
 
@@ -230,7 +239,7 @@ mod tests {
     async fn test_set_secret_ref_updates_field() {
         let pool = crate::db::test_pool().await;
         let acc = create(&pool, &sample("s@x.com")).await.unwrap();
-        set_secret_ref(&pool, acc.id, Some("kr/postblox/account/s@x.com/imap"))
+        set_secret_ref(&pool, acc.id, "kr/postblox/account/s@x.com/imap")
             .await
             .unwrap();
         let got = get(&pool, acc.id).await.unwrap().unwrap();
@@ -238,10 +247,6 @@ mod tests {
             got.secret_ref.as_deref(),
             Some("kr/postblox/account/s@x.com/imap")
         );
-
-        set_secret_ref(&pool, acc.id, None).await.unwrap();
-        let got = get(&pool, acc.id).await.unwrap().unwrap();
-        assert!(got.secret_ref.is_none());
     }
 
     #[tokio::test]

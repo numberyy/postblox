@@ -1,18 +1,20 @@
-//! Folder reconciliation: pull new IMAP messages and write them to
-//! the local SQLite store.
+//! Keeps the local copy equal to the mail server.
 //!
-//! The reconciler is intentionally framework-free: it takes a `&dyn
-//! ImapSync` for the network call so tests can substitute a mock and
-//! the production path stays the same shape.
+//! One [`account`] task per account owns the only connection to the server.
+//! It downloads mail, waits for changes, and executes the commands that
+//! change mail ([`Command`]), one after the other. The local copy changes
+//! only after the server accepted the change, so the two can not disagree
+//! about where a message is.
 
-pub mod error;
-pub mod manager;
-pub mod reconciler;
-pub mod state;
-pub mod worker;
+mod account;
+mod error;
+mod folder;
+mod manager;
 
+pub use account::{Command, CredentialSource, SyncConfig};
 pub use error::SyncError;
-pub use manager::WorkerManager;
-pub use reconciler::{reconcile_folder, ReconcileReport};
-pub use state::{publish_sync_state, SyncState, SyncStateEvent};
-pub use worker::{WorkerConfig, WorkerCredentialResolver};
+pub use folder::FolderReport;
+pub use manager::SyncManager;
+
+#[cfg(test)]
+mod tests;

@@ -1,25 +1,20 @@
 [advisories]
 unmaintained = "none"
+yanked = "deny"
 
 [licenses]
 allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
 ]
 exceptions = [
-    { crate = "foldhash@0.1.5", allow = ["Zlib"] },
-    { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
-    { crate = "quoted_printable@0.5.2", allow = ["0BSD"] },
-    { crate = "webpki-root-certs@1.0.7", allow = ["CDLA-Permissive-2.0"] },
-    { crate = "webpki-roots@1.0.7", allow = ["CDLA-Permissive-2.0"] },
-    { crate = "clipboard-win@5.4.1", allow = ["BSL-1.0"] },
-    { crate = "error-code@3.3.2", allow = ["BSL-1.0"] },
+    { crate = "foldhash", allow = ["Zlib"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [bans]

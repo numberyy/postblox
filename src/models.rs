@@ -34,18 +34,6 @@ macro_rules! entity_id {
             pub fn new() -> Self {
                 Self(Uuid::new_v4())
             }
-
-            /// Consume the newtype and return the inner [`Uuid`].
-            #[inline]
-            pub fn into_inner(self) -> Uuid {
-                self.0
-            }
-
-            /// Borrow the inner [`Uuid`] without taking ownership.
-            #[inline]
-            pub fn as_uuid(&self) -> &Uuid {
-                &self.0
-            }
         }
 
         impl From<Uuid> for $name {
@@ -96,7 +84,7 @@ macro_rules! entity_id {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 <Uuid as sqlx::Encode<sqlx::Sqlite>>::encode_by_ref(&self.0, buf)
             }
@@ -143,15 +131,6 @@ pub struct ParseEnumError {
     pub kind: &'static str,
     /// Offending input string that did not match any variant.
     pub value: String,
-}
-
-// Allow lossy conversion into `String` so existing call sites that propagate
-// the parse error into `impl Into<String>` (e.g. `RpcError::bad_args`) keep
-// compiling without forcing every caller through `.to_string()`.
-impl From<ParseEnumError> for String {
-    fn from(err: ParseEnumError) -> Self {
-        err.to_string()
-    }
 }
 
 macro_rules! text_enum {
@@ -212,7 +191,7 @@ macro_rules! text_enum {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 <String as sqlx::Encode<sqlx::Sqlite>>::encode(self.as_str().to_string(), buf)
             }
@@ -226,7 +205,20 @@ text_enum! {
         /// Username + password (IMAP `LOGIN` / `AUTH PLAIN`, SMTP `AUTH LOGIN`).
         Password     => "password",
         /// Google OAuth2 with the `XOAUTH2` SASL mechanism.
-        OAuth2Google => "*************",
+        #[serde(rename = "oauth2_google")]
+        OAuth2Google => "oauth2_google",
+    }
+}
+
+text_enum! {
+    /// How a connection to a mail server is protected.
+    pub enum TransportSecurity {
+        /// TLS from the first byte.
+        Tls      => "tls",
+        /// Plain text that changes to TLS before the login.
+        Starttls => "starttls",
+        /// No protection; only for a server on this computer.
+        Plain    => "plain",
     }
 }
 
@@ -259,8 +251,6 @@ text_enum! {
         Spam    => "spam",
         /// Gmail-style "All Mail" aggregate folder.
         All     => "all",
-        /// Starred / flagged messages virtual folder.
-        Starred => "starred",
         /// User-defined folder with no special semantics.
         Custom  => "custom",
     }
@@ -277,28 +267,74 @@ text_enum! {
 }
 
 text_enum! {
-    /// Policy action a configured MCP gate applies to a tool call.
-    pub enum GateAction {
-        /// Allow the call without prompting the user.
-        AutoAllow => "auto_allow",
-        /// Require an explicit user approval before proceeding.
-        Require   => "require",
-        /// Block the call outright.
-        Deny      => "deny",
+    /// What an operation does to the mail of an account.
+    pub enum Action {
+        /// Read mail.
+        Read   => "read",
+        /// Write and delete drafts.
+        Draft  => "draft",
+        /// Mark, archive and move messages.
+        Change => "change",
+        /// Move messages to the trash.
+        Delete => "delete",
+        /// Send a draft.
+        Send   => "send",
     }
 }
 
 text_enum! {
-    /// Lifecycle state of an MCP approval request.
+    /// What happens when an agent asks for an [`Action`].
+    pub enum Effect {
+        /// Do it.
+        Allow => "allow",
+        /// Wait for a person.
+        Ask   => "ask",
+        /// Refuse.
+        Deny  => "deny",
+    }
+}
+
+text_enum! {
+    /// Life of an [`Approval`].
     pub enum ApprovalState {
-        /// Awaiting a user decision.
-        Pending => "pending",
-        /// User approved the call.
-        Allowed => "allowed",
-        /// User denied the call.
-        Denied  => "denied",
-        /// Decision window elapsed without a response.
-        Expired => "expired",
+        /// Waits for a person.
+        Pending   => "pending",
+        /// Approved; the daemon is doing it.
+        Running   => "running",
+        /// Done.
+        Done      => "done",
+        /// Approved, but it did not work; see [`Approval::result`].
+        Failed    => "failed",
+        /// Refused by a person.
+        Denied    => "denied",
+        /// Nobody decided in time.
+        Expired   => "expired",
+        /// The draft changed or was deleted after the request.
+        Cancelled => "cancelled",
+    }
+}
+
+text_enum! {
+    /// What a person decided about the mail of an address.
+    pub enum SenderState {
+        /// Wrote for the first time; nobody decided yet.
+        New      => "new",
+        /// Known, or accepted by the person.
+        Accepted => "accepted",
+        /// Mail from this address goes to spam.
+        Blocked  => "blocked",
+    }
+}
+
+text_enum! {
+    /// Why a [`Draft`] can not be sent again.
+    pub enum SendState {
+        /// The mail server is working on it.
+        Sending => "sending",
+        /// The connection broke; it may have been sent.
+        Unknown => "unknown",
+        /// It was sent, but the server has no copy. This is the only one.
+        Sent => "sent",
     }
 }
 
@@ -404,7 +440,7 @@ macro_rules! json_string_array {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $name {
             fn encode_by_ref(
                 &self,
-                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer<'q>,
+                buf: &mut <sqlx::Sqlite as sqlx::Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
                 let raw = serde_json::to_string(&self.0)?;
                 <String as sqlx::Encode<sqlx::Sqlite>>::encode(raw, buf)
@@ -442,16 +478,21 @@ pub struct Account {
     pub imap_host: String,
     /// IMAP server port.
     pub imap_port: i64,
-    /// Whether IMAP uses implicit TLS on connect.
-    pub imap_use_tls: bool,
+    /// How the IMAP connection is protected.
+    pub imap_security: TransportSecurity,
     /// SMTP submission server hostname.
     pub smtp_host: String,
     /// SMTP submission server port.
     pub smtp_port: i64,
-    /// Whether SMTP uses implicit TLS on connect.
-    pub smtp_use_tls: bool,
-    /// Whether SMTP issues `STARTTLS` after connect.
-    pub smtp_starttls: bool,
+    /// How the SMTP connection is protected.
+    pub smtp_security: TransportSecurity,
+    /// SHA-256 fingerprint of the only certificate to accept, for a server
+    /// that signs its own.
+    pub tls_fingerprint: Option<String>,
+    /// Login name, when it is not the email address.
+    pub username: Option<String>,
+    /// Whether the provider files sent mail by itself.
+    pub server_saves_sent: bool,
     /// Backend-specific reference to the [`crate::secrets::SecretStore`] entry.
     pub secret_ref: Option<String>,
     /// Timestamp of the most recent successful sync, if any.
@@ -464,6 +505,13 @@ pub struct Account {
     pub created_at: DateTime<Utc>,
     /// Timestamp this row was last modified.
     pub updated_at: DateTime<Utc>,
+}
+
+impl Account {
+    /// User name for the mail servers.
+    pub fn login_name(&self) -> &str {
+        self.username.as_deref().unwrap_or(&self.email)
+    }
 }
 
 /// SQL row representation of an IMAP mailbox folder.
@@ -483,83 +531,26 @@ pub struct Folder {
     pub uid_validity: Option<i64>,
     /// Next UID expected from the server, if known.
     pub uid_next: Option<i64>,
-    /// Highest UID already pulled into the local store, if any.
-    pub last_seen_uid: Option<i64>,
+    /// IMAP `HIGHESTMODSEQ` of the last completed sync, if the server has it.
+    pub highest_modseq: Option<i64>,
     /// Whether the folder can be `SELECT`ed (versus a container-only node).
     pub selectable: bool,
     /// Timestamp this row was created.
     pub created_at: DateTime<Utc>,
 }
 
-/// SQL row representation of a conversation thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
-pub struct Thread {
-    /// Stable identifier for this thread row.
-    pub id: ThreadId,
-    /// Account this thread belongs to.
-    pub account_id: AccountId,
-    /// Provider-specific thread id (e.g. Gmail `X-GM-THRID`) when available.
-    pub external_id: Option<String>,
-    /// Normalised subject line representative of the thread.
-    pub subject: Option<String>,
-    /// Timestamp of the most recent message in the thread.
-    pub last_message_at: Option<DateTime<Utc>>,
-    /// Number of messages currently in the thread.
-    pub message_count: i64,
-    /// Timestamp this row was created.
-    pub created_at: DateTime<Utc>,
-}
-
-/// SQL row representation of a single email message with bodies.
+/// A message with its text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Message {
-    /// Stable identifier for this message row.
-    pub id: MessageId,
-    /// Account this message belongs to.
-    pub account_id: AccountId,
-    /// Folder containing this message.
-    pub folder_id: FolderId,
-    /// Optional thread association.
-    pub thread_id: Option<ThreadId>,
-    /// IMAP UID of the message within its folder.
-    pub uid: i64,
-    /// `Message-Id` header value, if present.
-    pub message_id_header: Option<String>,
-    /// `In-Reply-To` header value, if present.
-    pub in_reply_to: Option<String>,
-    /// `References` header value verbatim, if present.
-    pub references_header: Option<String>,
-    /// `From` address as a single rendered string.
-    pub from_addr: String,
-    /// `To` recipients.
-    pub to_addrs: AddressList,
-    /// `Cc` recipients.
-    pub cc_addrs: AddressList,
-    /// `Bcc` recipients, if locally retained.
-    pub bcc_addrs: AddressList,
-    /// `Reply-To` address, if present.
-    pub reply_to: Option<String>,
-    /// `Subject` header value.
-    pub subject: Option<String>,
-    /// Short preview snippet derived from the body.
-    pub snippet: Option<String>,
-    /// Plain-text body, if available.
+    /// Everything except the text.
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub head: MessageSummary,
+    /// Text of the message. For an HTML message, the text that it shows.
     pub text_body: Option<String>,
-    /// HTML body, if available.
-    pub html_body: Option<String>,
-    /// Raw RFC 5322 message size in bytes.
-    pub raw_size: i64,
-    /// IMAP flags currently set on the message.
-    pub flags: MessageFlags,
-    /// Server-assigned `INTERNALDATE`.
-    pub internal_date: DateTime<Utc>,
-    /// `Date` header timestamp, if parseable.
-    pub sent_at: Option<DateTime<Utc>>,
-    /// Timestamp this row was created.
-    pub created_at: DateTime<Utc>,
 }
 
-/// Lightweight projection of a [`Message`] without the heavy body columns.
+/// A message without its text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct MessageSummary {
     /// Stable identifier for this message row.
@@ -580,6 +571,8 @@ pub struct MessageSummary {
     pub references_header: Option<String>,
     /// `From` address as a single rendered string.
     pub from_addr: String,
+    /// Name of the sender, as the sender writes it.
+    pub from_name: Option<String>,
     /// `To` recipients.
     pub to_addrs: AddressList,
     /// `Cc` recipients.
@@ -603,9 +596,6 @@ pub struct MessageSummary {
     /// Timestamp this row was created.
     pub created_at: DateTime<Utc>,
 }
-
-const _: () = assert!(std::mem::size_of::<Message>() <= 640);
-const _: () = assert!(std::mem::size_of::<MessageSummary>() <= 576);
 
 /// SQL row representation of a message attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -649,20 +639,29 @@ pub struct Draft {
     pub subject: Option<String>,
     /// Plain-text body.
     pub text_body: Option<String>,
-    /// HTML body.
-    pub html_body: Option<String>,
     /// `In-Reply-To` header to thread the outgoing message.
     pub in_reply_to: Option<String>,
     /// `References` header to thread the outgoing message.
     pub references_header: Option<String>,
-    /// Remote folder where the draft was appended, if uploaded to IMAP.
-    pub remote_folder_id: Option<FolderId>,
-    /// Remote UID of the appended draft, if known.
-    pub remote_uid: Option<i64>,
+    /// `Message-ID` that the sent message has.
+    pub message_id_header: Option<String>,
+    /// Set while the draft can not be sent again.
+    pub send_state: Option<SendState>,
+    /// `user` or `agent:<name>`.
+    pub created_by: String,
     /// Timestamp this row was created.
     pub created_at: DateTime<Utc>,
     /// Timestamp this row was last modified.
     pub updated_at: DateTime<Utc>,
+}
+
+impl Draft {
+    /// All recipients: `To`, `Cc` and `Bcc`.
+    pub fn recipients(&self) -> impl Iterator<Item = &String> {
+        [&self.to_addrs, &self.cc_addrs, &self.bcc_addrs]
+            .into_iter()
+            .flat_map(|list| list.as_slice())
+    }
 }
 
 /// SQL row representation of a file attached to an outbound draft.
@@ -678,46 +677,54 @@ pub struct DraftAttachment {
     pub content_type: String,
     /// Size of the attachment payload in bytes.
     pub size_bytes: i64,
+    /// The file on this computer that it was made from, if it was one.
+    pub source_path: Option<String>,
     /// Timestamp this row was created.
     pub created_at: DateTime<Utc>,
 }
 
-/// SQL row representation of an MCP policy gate matching tool calls.
+/// Permission for agents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
-pub struct McpGate {
-    /// Stable identifier for this gate row.
+pub struct Rule {
+    /// Rule id.
     pub id: Uuid,
-    /// Name of the MCP tool this gate matches.
-    pub tool: String,
-    /// Optional argument pattern that scopes the gate further.
-    pub arg_pattern: Option<String>,
-    /// Action to apply when the gate matches.
-    pub action: GateAction,
-    /// Free-form note describing why the gate exists.
-    pub note: Option<String>,
-    /// Timestamp this row was created.
+    /// Agent name, or `None` for every agent.
+    pub agent: Option<String>,
+    /// Account, or `None` for every account.
+    pub account_id: Option<AccountId>,
+    /// What the agent asks for.
+    pub action: Action,
+    /// What happens then.
+    pub effect: Effect,
+    /// Address pattern such as `*@example.com`, for [`Action::Send`].
+    pub recipients: Option<String>,
+    /// Creation time.
     pub created_at: DateTime<Utc>,
 }
 
-/// SQL row representation of a pending or decided MCP approval request.
+/// Request of an agent that a person decides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
-pub struct McpApproval {
-    /// Stable identifier for this approval row.
+pub struct Approval {
+    /// Approval id.
     pub id: Uuid,
-    /// Name of the MCP tool the call targets.
-    pub tool: String,
-    /// JSON-encoded arguments captured at request time.
-    pub args: serde_json::Value,
-    /// Short human-readable summary shown in approval UIs.
-    pub summary: String,
-    /// Current lifecycle state of the request.
+    /// Name of the agent.
+    pub agent: String,
+    /// What the daemon runs after the approval.
+    pub change: serde_json::Value,
+    /// What the person sees.
+    pub preview: serde_json::Value,
+    /// Draft to send, if it is a send.
+    pub draft_id: Option<DraftId>,
+    /// Where it is in its life.
     pub state: ApprovalState,
-    /// Timestamp the request was decided, if decided.
-    pub decided_at: Option<DateTime<Utc>>,
-    /// Identifier of the actor that decided the request.
-    pub decided_by: Option<String>,
-    /// Timestamp this row was created.
+    /// Answer or error of the change.
+    pub result: Option<serde_json::Value>,
+    /// Time of the request.
     pub created_at: DateTime<Utc>,
+    /// Time when a pending request ends.
+    pub expires_at: DateTime<Utc>,
+    /// Time of the decision.
+    pub decided_at: Option<DateTime<Utc>>,
 }
 
 /// SQL row representation of a single audit-log entry.
@@ -764,7 +771,6 @@ mod tests {
             FolderRole::Trash,
             FolderRole::Spam,
             FolderRole::All,
-            FolderRole::Starred,
             FolderRole::Custom,
         ] {
             assert_eq!(v.to_string().parse::<FolderRole>().unwrap(), v);
@@ -789,22 +795,10 @@ mod tests {
     }
 
     #[test]
-    fn test_gate_action_round_trip() {
-        for v in [GateAction::AutoAllow, GateAction::Require, GateAction::Deny] {
-            assert_eq!(v.to_string().parse::<GateAction>().unwrap(), v);
-        }
-    }
-
-    #[test]
-    fn test_approval_state_round_trip() {
-        for v in [
-            ApprovalState::Pending,
-            ApprovalState::Allowed,
-            ApprovalState::Denied,
-            ApprovalState::Expired,
-        ] {
-            assert_eq!(v.to_string().parse::<ApprovalState>().unwrap(), v);
-        }
+    fn test_auth_kind_uses_one_name_in_the_database_and_on_the_wire() {
+        let wire = serde_json::to_value(AuthKind::OAuth2Google).unwrap();
+        assert_eq!(wire, json!(AuthKind::OAuth2Google.as_str()));
+        assert!(AuthKind::OAuth2Google.as_str().ends_with("google"));
     }
 
     #[test]

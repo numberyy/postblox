@@ -1,18 +1,17 @@
-//! CRUD for the `attachments` table.
-//!
-//! One row per MIME part that was persisted to the on-disk store by
-//! [`crate::attachments`]. Stores the originating message id, MIME
-//! metadata, [`AttachmentDisposition`] (inline vs. attachment), and
-//! the absolute `storage_path` the daemon serves bytes from. FK
-//! cascades on `message_id` keep orphan rows out of the table.
+//! The `attachments` table: one row for each file that
+//! [`crate::attachments`] stored. The row goes away with its message.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 
 use crate::db::DbError;
 use crate::models::{Attachment, AttachmentDisposition, AttachmentId, MessageId};
 
-const COLS: &str = "id, message_id, filename, content_type, content_id, size_bytes, \
-    disposition, storage_path, created_at";
+macro_rules! cols {
+    () => {
+        "id, message_id, filename, content_type, content_id, size_bytes, \
+    disposition, storage_path, created_at"
+    };
+}
 
 /// Input record for [`create`]: every column needed to insert a new
 /// row into the `attachments` table.
@@ -30,38 +29,31 @@ pub struct NewAttachment {
     pub size_bytes: i64,
     /// MIME `Content-Disposition` (inline vs attachment).
     pub disposition: AttachmentDisposition,
-    /// Filesystem path where the payload is stored.
+    /// Path of the file, relative to the directory of attachments.
     pub storage_path: String,
 }
 
-/// Insert an attachment row and return the persisted record.
+/// Insert a row.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the insert or the follow-up `SELECT` fails
-/// (FK violation when `message_id` is unknown, or any other SQLite error).
-pub async fn create(pool: &SqlitePool, new: &NewAttachment) -> Result<Attachment, DbError> {
-    let id = AttachmentId::new();
-    sqlx::query(
-        "INSERT INTO attachments (id, message_id, filename, content_type, content_id, \
-         size_bytes, disposition, storage_path) VALUES (?,?,?,?,?,?,?,?)",
-    )
-    .bind(id)
-    .bind(new.message_id)
-    .bind(&new.filename)
-    .bind(&new.content_type)
-    .bind(&new.content_id)
-    .bind(new.size_bytes)
-    .bind(new.disposition)
-    .bind(&new.storage_path)
-    .execute(pool)
-    .await?;
-    Ok(
-        sqlx::query_as::<_, Attachment>(&format!("SELECT {COLS} FROM attachments WHERE id = ?"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+/// Returns [`DbError::Sqlx`] if the insert fails, for example because the
+/// message does not exist.
+pub async fn create(executor: impl SqliteExecutor<'_>, new: &NewAttachment) -> Result<(), DbError> {
+    let q = "INSERT INTO attachments (id, message_id, filename, content_type, content_id, \
+             size_bytes, disposition, storage_path) VALUES (?,?,?,?,?,?,?,?)";
+    sqlx::query(q)
+        .bind(AttachmentId::new())
+        .bind(new.message_id)
+        .bind(&new.filename)
+        .bind(&new.content_type)
+        .bind(&new.content_id)
+        .bind(new.size_bytes)
+        .bind(new.disposition)
+        .bind(&new.storage_path)
+        .execute(executor)
+        .await?;
+    Ok(())
 }
 
 /// List every attachment row for a message, oldest first.
@@ -74,8 +66,10 @@ pub async fn list_for_message(
     pool: &SqlitePool,
     message_id: MessageId,
 ) -> Result<Vec<Attachment>, DbError> {
-    Ok(sqlx::query_as::<_, Attachment>(&format!(
-        "SELECT {COLS} FROM attachments WHERE message_id = ? ORDER BY created_at"
+    Ok(sqlx::query_as::<_, Attachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM attachments WHERE message_id = ? ORDER BY rowid"
     ))
     .bind(message_id)
     .fetch_all(pool)
@@ -89,87 +83,27 @@ pub async fn list_for_message(
 /// Returns [`DbError::Sqlx`] if the query or row decode fails. A missing
 /// row is reported as `Ok(None)`, not an error.
 pub async fn get(pool: &SqlitePool, id: AttachmentId) -> Result<Option<Attachment>, DbError> {
-    Ok(
-        sqlx::query_as::<_, Attachment>(&format!("SELECT {COLS} FROM attachments WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as::<_, Attachment>(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM attachments WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{accounts, folders, messages, test_pool};
-    use crate::models::{AddressList, AuthKind, FolderRole, MessageFlags};
-    use chrono::Utc;
-    use uuid::Uuid;
-
-    async fn message_id_for_test(pool: &SqlitePool) -> MessageId {
-        let a = accounts::create(
-            pool,
-            &accounts::NewAccount {
-                email: format!("u-{}@x.com", Uuid::new_v4()),
-                display_name: None,
-                auth_kind: AuthKind::Password,
-                imap_host: "i.x".into(),
-                imap_port: 993,
-                imap_use_tls: true,
-                smtp_host: "s.x".into(),
-                smtp_port: 465,
-                smtp_use_tls: true,
-                smtp_starttls: false,
-            },
-        )
-        .await
-        .unwrap();
-        let f = folders::upsert(
-            pool,
-            &folders::NewFolder {
-                account_id: a.id,
-                name: "INBOX".into(),
-                delimiter: "/".into(),
-                role: FolderRole::Inbox,
-                selectable: true,
-            },
-        )
-        .await
-        .unwrap();
-        let m = messages::create(
-            pool,
-            &messages::NewMessage {
-                account_id: a.id,
-                folder_id: f.id,
-                thread_id: None,
-                uid: 1,
-                message_id_header: Some("<m@x>".into()),
-                in_reply_to: None,
-                references_header: None,
-                from_addr: "alice@x".into(),
-                to_addrs: AddressList::default(),
-                cc_addrs: AddressList::default(),
-                bcc_addrs: AddressList::default(),
-                reply_to: None,
-                subject: None,
-                snippet: None,
-                text_body: None,
-                html_body: None,
-                raw_size: 0,
-                flags: MessageFlags::default(),
-                internal_date: Utc::now(),
-                sent_at: None,
-            },
-        )
-        .await
-        .unwrap();
-        m.id
-    }
+    use crate::db::messages::test_message_id;
+    use crate::db::test_pool;
 
     #[tokio::test]
     async fn test_create_and_list() {
         let pool = test_pool().await;
-        let mid = message_id_for_test(&pool).await;
-        let a = create(
+        let mid = test_message_id(&pool).await;
+        create(
             &pool,
             &NewAttachment {
                 message_id: mid,
@@ -185,7 +119,7 @@ mod tests {
         .unwrap();
         let list = list_for_message(&pool, mid).await.unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, a.id);
+        assert_eq!(list[0].storage_path, "abc/report.pdf");
     }
 
     #[tokio::test]
@@ -198,7 +132,7 @@ mod tests {
     #[tokio::test]
     async fn test_message_cascade_deletes_attachments() {
         let pool = test_pool().await;
-        let mid = message_id_for_test(&pool).await;
+        let mid = test_message_id(&pool).await;
         create(
             &pool,
             &NewAttachment {

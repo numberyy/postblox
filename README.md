@@ -1,147 +1,162 @@
 # postblox
 
 [![CI](https://github.com/numberyy/postblox/actions/workflows/ci.yml/badge.svg)](https://github.com/numberyy/postblox/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE-MIT)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE-APACHE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.80-orange.svg)](rust-toolchain.toml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**Local-first email TUI and MCP bridge for AI agents.**
+**Your coding agent works with your mail, and nothing leaves without your
+approval.**
 
-postblox connects to email accounts you already own (Gmail, Fastmail, …),
-keeps a local SQLite mirror in real time over IMAP IDLE, and exposes an
-MCP bridge so AI agents can read events freely and call tools through
-per-tool / per-pattern approval gates.
+postblox connects to the mail accounts that you have. It keeps a local copy,
+and gives it to two users: you, in a fast mail program in the terminal, and
+your coding agent, as MCP tools and as a command line with JSON output.
 
-> **Status:** pre-1.0 and under active development. Expect rough edges
-> and breaking changes. `main` is stable; day-to-day work happens on
-> `dev`.
+- **Agents read and write drafts. You send.** To send, archive, move or delete
+  mail, an agent asks. You see the exact message and press `y` or `n`. If the
+  draft changes after the question, the approval ends.
+- **Rules for what you trust.** For example `allow send to *@mycompany.com by
+  codex` or `deny read in private@example.com`. A daily limit holds for mail
+  that agents send without a question.
+- **A complete mail program.** All accounts in one inbox, search, conversations,
+  a composer, files, undo. Changes go to the server. New mail in the inbox is
+  here in about a second, and changes in other folders in five minutes or less.
+- **Local.** One program and one SQLite file. No account with us, no server of
+  ours, no tracking.
 
-## Why
+> **Status:** before version 1.0. It is tested against Dovecot. Gmail, Fastmail,
+> iCloud, Yahoo and Proton Mail Bridge have presets, but tell us how they work
+> for you.
 
-- **Beautiful, fast TUI.** Gmail-class layout, FTS5 search, live updates
-  driven by IMAP IDLE.
-- **MCP bridge.** Outbound notifications stream freely; inbound tool
-  calls run through per-tool, per-arg-pattern approval gates.
-- **Instant sync.** IDLE plus write-through actions: a flag toggle in
-  the TUI is reflected on the server before the next frame renders.
-- **Bring your own accounts.** No mail server, no SMTP relay, no signup.
-- **One file.** Everything lives in a single SQLite database you own.
+![The inbox of postblox, with two requests of agents](assets/inbox.png)
 
-## Architecture
+![An agent asks to send a reply, and the keys to approve or deny it](assets/approval.png)
 
-```
-            ┌──────────────────────────────────────┐
-            │              postbloxd                │
-            │ ┌─────────┐  ┌────────┐  ┌─────────┐ │
-            │ │ IMAP    │  │ SQLite │  │ MCP     │ │
-            │ │ workers │←→│  pool  │←→│ gates   │ │
-            │ └─────────┘  └────────┘  └─────────┘ │
-            │            ↑↓ Unix socket            │
-            └──────────────────────────────────────┘
-                          ↑↓     ↑↓
-                       ┌──────┐ ┌──────────┐
-                       │ TUI  │ │ MCP shim │
-                       └──────┘ └──────────┘
-```
+## Start
 
-A single daemon owns the DB pool and the IMAP IDLE connections. Clients
-(the TUI, the MCP shim) speak length-prefixed JSON frames over a Unix
-socket — `~/.local/share/postblox/postbloxd.sock` by default.
-
-## Screenshots
-
-The TUI ships three themes; `dark` is the default.
-
-![postblox TUI — dark theme](assets/postblox-dark.png)
-
-![postblox TUI — light theme](assets/postblox-light.png)
-
-
-## Install
+You need Linux or macOS, and Rust 1.98 or newer.
 
 ```sh
-git clone https://github.com/numberyy/postblox
-cd postblox
-cargo install --path . --locked
+cargo install --git https://github.com/numberyy/postblox --locked
+postblox account add you@example.com   # asks for the password, checks both servers
+postblox setup claude                  # or: postblox setup codex
+postblox                               # opens the mail program
 ```
 
-Requires:
-- Rust **1.80+** (see `rust-toolchain.toml`)
-- A POSIX system (Linux or macOS). Windows isn't supported yet.
+Then ask your agent: *"What is new in my mail? Write a reply to Ann."*
 
-## Quick start
+To look at postblox without an account, run `just demo` in a copy of this
+repository. It uses invented mail, and nothing leaves your computer.
+
+### Accounts
+
+| Provider | What to use |
+|---|---|
+| Gmail | An [app password](https://myaccount.google.com/apppasswords), or your own Google client with `--google-client FILE` |
+| Fastmail, iCloud, Yahoo | An app password |
+| Proton Mail | [Proton Mail Bridge](https://proton.me/mail/bridge) with its password. The first try shows the fingerprint of the Bridge certificate; run the command again with `--fingerprint` |
+| Others | `--imap HOST:PORT --smtp HOST:PORT` |
+
+Microsoft accounts do not work, because Microsoft does not accept passwords.
+
+## For you
+
+`postblox` opens the mail program. Press `?` for the keys of the page that you
+see, and `:` to find a command by its name.
+
+| Keys | |
+|---|---|
+| `enter` `q` | open, back |
+| `r` `R` `f` `c` | reply, reply to everybody, forward, write |
+| `e` `d` `m` `!` | archive, trash, move, spam |
+| `x` `z` | select more than one, undo |
+| `/` | search: `from:ann is:unread after:7d "exact words" -without` |
+| `g` | go to a folder, the drafts, new senders, rules, or the activity of agents |
+| `A` | go to the requests of agents |
+
+## For agents
+
+`postblox setup claude` and `postblox setup codex` add the MCP server to your
+agent. For another agent, use the command `postblox mcp`.
+
+Codex also asks by itself before some tools, such as `send`. If the question of
+postblox is enough for you, add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.postblox.tools.send]
+approval_mode = "approve"
+```
+
+The same tools are commands, for agents with a shell and for scripts. They print
+JSON, and they follow the same rules:
 
 ```sh
-just demo
+postblox search 'from:ann is:unread'
+postblox read MESSAGE_ID --thread
+postblox draft --reply-to MESSAGE_ID --text 'Friday is fine.'
+postblox send DRAFT_ID                          # {"status":"pending_approval",...}
+postblox approval APPROVAL_ID --wait-seconds 50 # what you decided
+postblox watch --once                           # waits for the next new message
 ```
 
-`just demo` builds the workspace in release mode, spins up a fresh
-`postbloxd` against a tempdir, seeds it with three demo accounts
-(folders, threads, messages, drafts, MCP gates, pending approvals), and
-launches the TUI. Quit the TUI to tear everything down — no real IMAP,
-SMTP, OAuth, or keyring is touched.
+Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 not found, 4 not allowed,
+5 the mail server failed.
 
-For day-to-day development, `just check` runs `cargo fmt --check`,
-workspace clippy with `-D warnings`, and the workspace test suite.
+### What agents may do
 
-### Connecting a real account
+| | Without a rule |
+|---|---|
+| `read`, `draft` | allowed |
+| `change` (marks, archive, move), `delete` (trash), `send` | needs your approval |
 
-```sh
-# Start the daemon (foreground; ctrl-c to stop).
-postbloxd
+Change this on the rules page (`g`, then "Rules for agents"):
 
-# In another shell, launch the TUI.
-postblox
+```
+allow|ask|deny  read|draft|change|delete|send  [to ADDRESS] [by AGENT] [in ACCOUNT]
 ```
 
-The TUI drives account setup, sync, search, reading, and composing. The
-MCP bridge (`postblox-mcp`) speaks JSON-RPC over stdio for AI agents —
-point your MCP client at it to read events and call gated tools. Both
-clients talk to the same daemon over the Unix socket; see
-`tests/ipc_integration.rs` for the raw wire format.
+The strictest rule wins. `*` stands for any text in an address, and commas
+separate addresses. Every recipient must be allowed. One request of an agent has
+100 messages or fewer, so that you can see each of them. Agents can not delete
+for ever, add accounts, change rules, or approve.
 
-## Configuration
+Mail is written by other people, and it can try to give orders to your agent.
+postblox removes the usual kinds of hidden text and all control characters, marks
+the text as data, and shows new senders to you and to the agent. Read
+[SECURITY.md](SECURITY.md) for what this does not protect.
 
-postblox reads:
+## Settings
 
-- `POSTBLOX_DB` — database path (default `$XDG_DATA_HOME/postblox/postblox.db`).
-- `POSTBLOX_SOCKET` — socket path (default `$XDG_RUNTIME_DIR/postblox.sock`).
-- `RUST_LOG` — standard `tracing-subscriber` env filter.
+Most people need none. See [`postblox.toml.example`](postblox.toml.example).
 
-Account credentials live in your OS keyring; see [`SECURITY.md`](SECURITY.md).
+| What | Where | Other place |
+|---|---|---|
+| Settings | `~/.config/postblox/postblox.toml` | `POSTBLOX_CONFIG` |
+| Mail | `~/.local/share/postblox/postblox.db` | `POSTBLOX_DB` |
+| Files of messages | `attachments` beside the mail | `POSTBLOX_ATTACHMENTS` |
+| Socket | `$XDG_RUNTIME_DIR/postblox/postblox.sock` | `POSTBLOX_SOCKET` |
+| Log | `postbloxd.log` beside the mail | |
+| Passwords | the keyring of the system | |
 
-## Roadmap
+These are the places on Linux; macOS uses `~/Library/Application Support`.
+`postblox doctor` shows the places and checks each account.
 
-Tracked in [`CHANGELOG.md`](CHANGELOG.md). At a glance:
+## How it works
 
-- SQLite schema + FTS5 search ✅
-- `postbloxd` daemon over a Unix socket ✅
-- Local write-through ops + event bus ✅
-- IMAP IDLE workers + SMTP submission ✅
-- TUI client over the socket ✅
-- MCP bridge with per-tool, per-pattern approval gates ✅
-- OS keyring + Gmail OAuth2 ✅
-- Optional Bitwarden secret-store backend
-- Optional LLM-gateway-driven hybrid search
+```
+ mail program ──┐
+ command line ──┼── socket ── daemon ──┬── IMAP and SMTP servers
+ MCP server   ──┘                      └── SQLite
+```
 
-## Contributing
+One background process (the daemon) has the accounts, the passwords and the
+rules. The first command starts it, and `postblox stop` ends it. All other parts
+talk to it, so a rule is the same for each of them.
 
-PRs are welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) (the project's
-code rules) before opening one. Open PRs against `main`; CI must be green
-before review.
+## Help to build it
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md). `just check` runs the checks,
+`just test-mail-server` runs the tests with a real mail server.
 
 ## License
 
-Dual-licensed under either of:
-
-- [MIT](LICENSE-MIT)
-- [Apache License, Version 2.0](LICENSE-APACHE)
-
-at your option.
-
-## Contribution
-
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in this project by you, as defined in the
-Apache-2.0 license, shall be dual-licensed as above, without any
-additional terms or conditions.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose. If you send a
+contribution, you offer it under both licenses, without other conditions.

@@ -1,97 +1,70 @@
-//! Append-only audit log for user/agent actions.
-//!
-//! Records who (`actor` — `user`, `mcp:<tool>`, …) did what
-//! (`action`) to which target, plus a free-form JSON `details`
-//! payload. Pagination uses `(created_at DESC, rowid DESC)` so
-//! same-millisecond inserts still produce a deterministic order.
-//! Writes never block the caller's hot path — the daemon records
-//! after the underlying op succeeds.
+//! The `audit_log` table: who changed what, and when.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 use uuid::Uuid;
 
 use crate::db::DbError;
 use crate::models::AuditEntry;
 
-const COLS: &str = "id, actor, action, target, details, created_at";
-
-/// Input record for [`record`]: every column needed to insert a new
-/// row into the `audit_log` table.
+/// An entry to store.
 #[derive(Debug, Clone)]
 pub struct NewAuditEntry {
-    /// Actor identifier (e.g. `"user"`, `"mcp:send"`).
+    /// `user`, or `agent:<name>`.
     pub actor: String,
-    /// Logical action name (e.g. `"message.delete"`).
+    /// What happened, such as `message.send`.
     pub action: String,
-    /// Optional identifier of the entity acted upon.
+    /// Id of what was changed.
     pub target: Option<String>,
-    /// JSON detail payload describing the action.
+    /// Text for the person in `what`, and more about the action.
     pub details: Value,
 }
 
-/// Insert an audit-log entry and return the persisted record.
+/// Store an entry.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the insert or the follow-up `SELECT` fails.
-pub async fn record(pool: &SqlitePool, new: &NewAuditEntry) -> Result<AuditEntry, DbError> {
-    let id = Uuid::new_v4();
+/// Returns [`DbError::Sqlx`] if the insert fails.
+pub async fn record(executor: impl SqliteExecutor<'_>, new: &NewAuditEntry) -> Result<(), DbError> {
     sqlx::query("INSERT INTO audit_log (id, actor, action, target, details) VALUES (?,?,?,?,?)")
-        .bind(id)
+        .bind(Uuid::new_v4())
         .bind(&new.actor)
         .bind(&new.action)
         .bind(&new.target)
         .bind(&new.details)
-        .execute(pool)
+        .execute(executor)
         .await?;
-    Ok(
-        sqlx::query_as::<_, AuditEntry>(&format!("SELECT {COLS} FROM audit_log WHERE id = ?"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(())
 }
 
-/// List recent audit entries, newest first, with a stable rowid tie-break.
+/// List entries, newest first.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Sqlx`] if the query or row decode fails.
-pub async fn list_recent(
-    pool: &SqlitePool,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<AuditEntry>, DbError> {
-    // rowid is the strictly-monotonic insertion order; created_at can
-    // collide on the same millisecond. Tie-break on rowid so pagination
-    // is deterministic.
-    Ok(sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT {COLS} FROM audit_log ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
-    ))
+pub async fn list_recent(pool: &SqlitePool, limit: i64) -> Result<Vec<AuditEntry>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT id, actor, action, target, details, created_at FROM audit_log \
+         ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    )
     .bind(limit.clamp(1, 500))
-    .bind(offset.max(0))
     .fetch_all(pool)
     .await?)
 }
 
-/// List recent audit entries for a single actor, newest first.
+/// Count the messages that agents sent since `since` without an approval.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the query or row decode fails.
-pub async fn list_by_actor(
-    pool: &SqlitePool,
-    actor: &str,
-    limit: i64,
-) -> Result<Vec<AuditEntry>, DbError> {
-    Ok(sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT {COLS} FROM audit_log WHERE actor = ? \
-         ORDER BY created_at DESC, rowid DESC LIMIT ?"
-    ))
-    .bind(actor)
-    .bind(limit.clamp(1, 500))
-    .fetch_all(pool)
+/// Returns [`DbError::Sqlx`] if the query fails.
+pub async fn count_agent_sends(pool: &SqlitePool, since: DateTime<Utc>) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log \
+         WHERE action = 'message.send' AND actor LIKE 'agent:%' AND created_at >= ?",
+    )
+    .bind(since)
+    .fetch_one(pool)
     .await?)
 }
 
@@ -111,96 +84,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_round_trip() {
-        let pool = test_pool().await;
-        let e = record(&pool, &entry("user", "archive")).await.unwrap();
-        assert_eq!(e.action, "archive");
-        assert_eq!(e.target.as_deref(), Some("msg-123"));
-    }
-
-    #[tokio::test]
-    async fn test_list_recent_orders_desc_with_pagination() {
-        let pool = test_pool().await;
-        for i in 0..5 {
-            record(&pool, &entry("user", &format!("a{i}")))
-                .await
-                .unwrap();
-        }
-        let page = list_recent(&pool, 2, 1).await.unwrap();
-        assert_eq!(page.len(), 2);
-        // Most recent is i=4; with offset=1 we expect i=3 then i=2.
-        assert_eq!(page[0].action, "a3");
-        assert_eq!(page[1].action, "a2");
-    }
-
-    #[tokio::test]
-    async fn test_list_recent_negative_limit_clamps_to_one() {
-        let pool = test_pool().await;
-        for i in 0..3 {
-            record(&pool, &entry("user", &format!("a{i}")))
-                .await
-                .unwrap();
-        }
-        let page = list_recent(&pool, -1, 0).await.unwrap();
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].action, "a2");
-    }
-
-    #[tokio::test]
-    async fn test_list_recent_oversized_limit_clamps_to_cap() {
+    async fn test_list_recent_is_newest_first_and_bounded() {
         let pool = test_pool().await;
         for i in 0..501 {
-            record(&pool, &entry("user", &format!("a{i}")))
-                .await
-                .unwrap();
+            let action = format!("a{i}");
+            record(&pool, &entry("user", &action)).await.unwrap();
         }
-        let page = list_recent(&pool, 1_000, 0).await.unwrap();
+        let page = list_recent(&pool, 1_000).await.unwrap();
         assert_eq!(page.len(), 500);
         assert_eq!(page[0].action, "a500");
+        assert_eq!(page[0].target.as_deref(), Some("msg-123"));
         assert_eq!(page[499].action, "a1");
+        assert_eq!(list_recent(&pool, -1).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn test_list_recent_negative_offset_behaves_as_zero() {
+    async fn test_count_agent_sends_ignores_other_entries() {
         let pool = test_pool().await;
-        for i in 0..3 {
-            record(&pool, &entry("user", &format!("a{i}")))
-                .await
-                .unwrap();
+        for (actor, action) in [
+            ("agent:a", "message.send"),
+            ("agent:b", "message.send"),
+            ("agent:a", "message.trash"),
+            ("user", "message.send"),
+        ] {
+            record(&pool, &entry(actor, action)).await.unwrap();
         }
-        let negative_offset = list_recent(&pool, 2, -10).await.unwrap();
-        let zero_offset = list_recent(&pool, 2, 0).await.unwrap();
-        let negative_actions: Vec<_> = negative_offset
-            .iter()
-            .map(|entry| entry.action.as_str())
-            .collect();
-        let zero_actions: Vec<_> = zero_offset
-            .iter()
-            .map(|entry| entry.action.as_str())
-            .collect();
-        assert_eq!(negative_actions, zero_actions);
-    }
-
-    #[tokio::test]
-    async fn test_list_by_actor_filters() {
-        let pool = test_pool().await;
-        record(&pool, &entry("user", "send")).await.unwrap();
-        record(&pool, &entry("mcp:send", "send")).await.unwrap();
-        let user_only = list_by_actor(&pool, "user", 10).await.unwrap();
-        assert_eq!(user_only.len(), 1);
-        assert_eq!(user_only[0].actor, "user");
-    }
-
-    #[tokio::test]
-    async fn test_list_by_actor_negative_limit_clamps_to_one() {
-        let pool = test_pool().await;
-        for i in 0..3 {
-            record(&pool, &entry("user", &format!("a{i}")))
-                .await
-                .unwrap();
-        }
-        let user_only = list_by_actor(&pool, "user", -1).await.unwrap();
-        assert_eq!(user_only.len(), 1);
-        assert_eq!(user_only[0].action, "a2");
+        let hour = chrono::Duration::hours(1);
+        let count = |since| count_agent_sends(&pool, since);
+        assert_eq!(count(Utc::now() - hour).await.unwrap(), 2);
+        assert_eq!(count(Utc::now() + hour).await.unwrap(), 0);
     }
 }

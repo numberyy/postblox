@@ -1,139 +1,175 @@
-//! On-the-wire JSON shapes.
+//! The messages on the socket.
 //!
-//! A frame is one of three top-level objects, distinguished by which
-//! discriminator key is present:
-//!
-//! - request:  `{ "id": N, "op": "...", "args": {...} }`
-//! - response: `{ "id": N, "ok": true|false, "data": ..., "error": {...}? }`
-//! - event:    `{ "sub": N, "topic": "...", "data": ... }`
-//!
-//! We use `serde(untagged)` plus required-key disambiguation rather than
-//! a `kind: "..."` discriminator to keep the wire compact and the
-//! reference clients (TUI, MCP) easy to write.
+//! A frame is a length (`u32`, big endian) and that many bytes of JSON. A
+//! client sends [`Request`] frames. The daemon answers each with a
+//! [`Response`], in any order, and sends [`Event`] frames in between.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Client → daemon.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+use super::hub::Topic;
+
+/// Largest frame. A bigger answer becomes [`ErrorCode::TooLarge`].
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// A request of a client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
-    /// Caller-assigned correlation id; reused in the matching [`Response`].
+    /// Number that the answer repeats.
     pub id: u64,
-    /// Operation name (e.g. `"ping"`, `"account.list"`).
+    /// Name of the operation.
     pub op: String,
-    /// Operation-specific argument payload; defaults to JSON `null`.
+    /// Arguments of the operation.
     #[serde(default)]
-    pub args: serde_json::Value,
+    pub args: Value,
 }
 
-/// Daemon → client (in reply to a Request with the matching `id`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// The answer to one request: `error`, or else `data`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
-    /// Correlation id copied from the originating [`Request`].
+    /// Number of the request.
     pub id: u64,
-    /// `true` for successful responses, `false` when `error` is set.
-    pub ok: bool,
-    /// Operation-specific success payload; omitted on the wire when null.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub data: serde_json::Value,
-    /// Failure payload when `ok` is `false`; omitted on success.
+    /// Result of the operation.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+    /// Why the operation failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
 }
 
-/// Daemon → client, pushed for an active subscription.
-///
-/// The server encodes events from `EventOut` (`super::server::EventOut`)
-/// which holds the topic as `&'static str`; the wire shape is identical.
-/// Client-side `Event` keeps `String` so existing consumers can call
-/// `event.topic.as_str()` without lifetime bounds.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Something that happened in the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Subscription handle identifying which client subscription this
-    /// event belongs to.
-    pub sub: u64,
-    /// Topic name (e.g. `"mail.new"`).
-    pub topic: String,
-    /// Topic-specific event payload.
-    #[serde(default)]
-    pub data: serde_json::Value,
+    /// What happened.
+    pub topic: Topic,
+    /// Details.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
 }
 
-/// Tagged error used inside [`Response`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[non_exhaustive]
+/// A frame from the daemon.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ServerFrame {
+    Event(Event),
+    Response(Response),
+}
+
+/// Why a request failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("{message}")]
 pub struct RpcError {
-    /// Machine-readable error code (e.g. `"unknown_op"`, `"bad_args"`).
-    pub code: String,
-    /// Human-readable error message.
+    /// The kind of failure, for programs.
+    pub code: ErrorCode,
+    /// What happened and what to do, for people.
     pub message: String,
 }
 
+/// Kinds of failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The request is wrong.
+    BadArgs,
+    /// The thing does not exist.
+    NotFound,
+    /// The caller may not do this.
+    Denied,
+    /// The mail server does not accept the password or the sign-in.
+    AuthFailed,
+    /// The mail server can not be reached now.
+    Offline,
+    /// The mail server said no.
+    Refused,
+    /// The thing changed in the meantime.
+    Conflict,
+    /// Nobody knows whether the message was sent.
+    SendUnknown,
+    /// The answer is too big for one frame.
+    TooLarge,
+    /// A fault in the daemon.
+    #[serde(other)]
+    Internal,
+}
+
 impl RpcError {
-    #[cold]
-    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: message.into(),
         }
     }
 
-    #[cold]
-    pub(crate) fn unknown_op(op: &str) -> Self {
-        Self::new("unknown_op", format!("unknown op '{op}'"))
+    /// The request has a wrong argument.
+    pub fn bad_args(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BadArgs, message)
     }
 
-    #[cold]
-    pub(crate) fn bad_args(message: impl Into<String>) -> Self {
-        Self::new("bad_args", message)
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
     }
 
-    #[cold]
-    pub(crate) fn internal(message: impl Into<String>) -> Self {
-        Self::new("internal", message)
+    pub(crate) fn denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Denied, message)
     }
 
-    /// Build an `internal` error with the conventional `"<context>: <err>"`
-    /// message — folds the boilerplate that otherwise repeats at every
-    /// `.map_err(|e| RpcError::internal(format!("op: {e}")))?` call site.
-    #[cold]
-    pub(crate) fn internal_ctx(
-        context: impl std::fmt::Display,
-        err: impl std::fmt::Display,
-    ) -> Self {
-        Self::new("internal", format!("{context}: {err}"))
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
+        Self::new(ErrorCode::Internal, error.to_string())
     }
 }
 
-/// Wire frame: one of the three shapes above. Matched by required keys,
-/// not by an explicit discriminator, so existing clients don't need to
-/// know about new frame kinds we add later.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(untagged)]
-#[non_exhaustive]
-pub(crate) enum Frame {
-    Request(Request),
-    Response(Response),
-    Event(Event),
+/// Why a frame could not be read or written.
+#[derive(Debug, Error)]
+pub enum WireError {
+    /// The socket failed or was closed.
+    #[error("connection: {0}")]
+    Io(#[from] std::io::Error),
+    /// The frame is bigger than [`MAX_FRAME_BYTES`].
+    #[error("frame of {0} bytes is too large")]
+    TooLarge(usize),
+    /// The frame is not the expected JSON.
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
-impl Response {
-    pub(crate) fn ok(id: u64, data: serde_json::Value) -> Self {
-        Self {
-            id,
-            ok: true,
-            data,
-            error: None,
-        }
+impl WireError {
+    /// Whether the other side closed the connection.
+    pub(super) fn is_closed(&self) -> bool {
+        use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+        matches!(self, Self::Io(error) if matches!(error.kind(), UnexpectedEof | ConnectionReset))
     }
+}
 
-    pub(crate) fn err(id: u64, error: RpcError) -> Self {
-        Self {
-            id,
-            ok: false,
-            data: serde_json::Value::Null,
-            error: Some(error),
-        }
+/// Render a frame with its length.
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, WireError> {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME_BYTES {
+        return Err(WireError::TooLarge(length));
     }
+    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    Ok(frame)
+}
+
+/// Read one frame. `buffer` is reused between calls.
+pub(super) async fn read_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut Vec<u8>,
+) -> Result<T, WireError> {
+    let length = reader.read_u32().await? as usize;
+    if length > MAX_FRAME_BYTES {
+        return Err(WireError::TooLarge(length));
+    }
+    buffer.resize(length, 0);
+    reader.read_exact(buffer).await?;
+    Ok(serde_json::from_slice(buffer)?)
 }
 
 #[cfg(test)]
@@ -141,88 +177,57 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn test_request_round_trip() {
-        let r = Request {
-            id: 42,
-            op: "ping".into(),
-            args: json!({"a": 1}),
-        };
-        let s = serde_json::to_string(&r).unwrap();
-        let r2: Request = serde_json::from_str(&s).unwrap();
-        assert_eq!(r, r2);
-    }
-
-    #[test]
-    fn test_request_with_missing_args_defaults_to_null() {
-        let r: Request = serde_json::from_str(r#"{"id":1,"op":"ping"}"#).unwrap();
-        assert!(r.args.is_null());
-    }
-
-    #[test]
-    fn test_response_ok_omits_error_field() {
-        let r = Response::ok(1, json!({"v": 7}));
-        let s = serde_json::to_string(&r).unwrap();
-        assert!(!s.contains("error"));
-        assert!(s.contains("\"ok\":true"));
-    }
-
-    #[test]
-    fn test_response_err_carries_error_payload() {
-        let r = Response::err(1, RpcError::unknown_op("frob"));
-        let s = serde_json::to_string(&r).unwrap();
-        assert!(s.contains("\"ok\":false"));
-        assert!(s.contains("unknown_op"));
-        assert!(s.contains("frob"));
-    }
-
-    #[test]
-    fn test_response_round_trip_preserves_error_shape() {
-        let r = Response::err(1, RpcError::bad_args("missing 'to'"));
-        let s = serde_json::to_string(&r).unwrap();
-        let r2: Response = serde_json::from_str(&s).unwrap();
-        assert_eq!(r, r2);
-    }
-
-    #[test]
-    fn test_event_round_trip() {
-        let e = Event {
-            sub: 9,
-            topic: "mail.new".into(),
-            data: json!({"id": "abc"}),
-        };
-        let s = serde_json::to_string(&e).unwrap();
-        let e2: Event = serde_json::from_str(&s).unwrap();
-        assert_eq!(e, e2);
-    }
-
-    #[test]
-    fn test_frame_disambiguates_request() {
-        let f: Frame = serde_json::from_str(r#"{"id":1,"op":"ping"}"#).unwrap();
-        assert!(matches!(f, Frame::Request(_)));
-    }
-
-    #[test]
-    fn test_frame_disambiguates_response() {
-        let f: Frame = serde_json::from_str(r#"{"id":1,"ok":true,"data":{"x":1}}"#).unwrap();
-        assert!(matches!(f, Frame::Response(_)));
-    }
-
-    #[test]
-    fn test_frame_disambiguates_event() {
-        let f: Frame = serde_json::from_str(r#"{"sub":2,"topic":"mail.new","data":{}}"#).unwrap();
-        assert!(matches!(f, Frame::Event(_)));
-    }
-
-    #[test]
-    fn test_frame_serialization_round_trip_request() {
-        let f = Frame::Request(Request {
-            id: 1,
+    #[tokio::test]
+    async fn test_frames_round_trip_and_end_at_the_close() {
+        let request = Request {
+            id: 7,
             op: "x".into(),
-            args: json!(null),
-        });
-        let s = serde_json::to_string(&f).unwrap();
-        let f2: Frame = serde_json::from_str(&s).unwrap();
-        assert_eq!(f, f2);
+            args: json!({"text": "Grüße"}),
+        };
+        let mut bytes = encode(&request).unwrap();
+        bytes.extend(encode(&request).unwrap());
+        let mut reader = bytes.as_slice();
+        let mut buffer = Vec::new();
+        for _ in 0..2 {
+            let read: Request = read_frame(&mut reader, &mut buffer).await.unwrap();
+            assert_eq!(read, request);
+        }
+        let end = read_frame::<Request>(&mut reader, &mut buffer).await;
+        assert!(end.unwrap_err().is_closed());
+    }
+
+    #[tokio::test]
+    async fn test_read_frame_refuses_a_huge_length_and_bad_json() {
+        let mut buffer = Vec::new();
+        let mut huge: &[u8] = &[0xff, 0xff, 0xff, 0xff];
+        let error = read_frame::<Request>(&mut huge, &mut buffer).await;
+        assert!(matches!(error, Err(WireError::TooLarge(_))));
+        for mut bad in [&b"\0\0\0\0"[..], &b"\0\0\0\x02[]"[..]] {
+            let error = read_frame::<Request>(&mut bad, &mut buffer).await;
+            assert!(matches!(error, Err(WireError::Json(_))));
+        }
+    }
+
+    #[test]
+    fn test_encode_refuses_a_frame_over_the_limit() {
+        let text = "x".repeat(MAX_FRAME_BYTES);
+        assert!(matches!(encode(&text), Err(WireError::TooLarge(_))));
+    }
+
+    #[test]
+    fn test_server_frames_are_told_apart() {
+        let read = |json: Value| serde_json::from_value::<ServerFrame>(json).unwrap();
+        let event = read(json!({"topic": "mail.new", "data": {}}));
+        assert!(matches!(event, ServerFrame::Event(_)));
+        let response = read(json!({"id": 1, "data": {"topic": "mail.new"}}));
+        assert!(matches!(response, ServerFrame::Response(_)));
+        assert!(matches!(read(json!({"id": 1})), ServerFrame::Response(_)));
+    }
+
+    #[test]
+    fn test_unknown_error_code_of_a_newer_daemon_is_internal() {
+        let error: RpcError =
+            serde_json::from_value(json!({"code": "brand_new", "message": "m"})).unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
     }
 }

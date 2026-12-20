@@ -1,82 +1,76 @@
-//! Strip quoted history and signature blocks from a plain-text reply.
-//!
-//! Single entry point: [`extract_reply`]. The reply body is split on
-//! `\n` and walked top-down; the first cutoff line wins:
-//!
-//! - `--` or `\u{2014}` (em dash) — signature separator.
-//! - `On … wrote:` (single line) and the multi-line Gmail-mobile wrap.
-//! - Outlook-style `From:` / `Sent:` / `To:` / `Subject:` header block.
-//!
-//! Lines before the cutoff that look like quotes (`>` prefix, etc.) are
-//! filtered out, then the result is trimmed. Pure function, framework-
-//! free, used by both the TUI and the MCP bridge to summarise a reply
-//! without the original conversation.
+//! The text that a person added to a conversation, without the messages that
+//! the mail program repeated and without the signature.
 
-/// Return only the newly written portion of a reply body.
+/// Most lines of a signature. A longer text below `--` belongs to the message.
+const MAX_SIGNATURE_LINES: usize = 10;
+
+/// Return only the newly written portion of a reply body: the text above,
+/// between and below the quoted messages.
 ///
 /// # Examples
 ///
 /// ```
-/// let reply = "Sounds good.\n\nOn Mon, Alice wrote:\n> Original";
-/// assert_eq!(postblox_mail::reply_extract::extract_reply(reply), "Sounds good.");
+/// use postblox_mail::reply_extract::extract_reply;
+///
+/// let reply = "Sounds good.\n\nOn Mon, Alice wrote:\n> Lunch?";
+/// assert_eq!(extract_reply(reply), "Sounds good.");
 /// ```
 pub fn extract_reply(text: &str) -> String {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.split('\n').collect();
+    let mut kept = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if is_quote_line(lines[at]) {
+            at += 1;
+            continue;
+        }
+        if is_outlook_header_block(&lines, at) {
+            break;
+        }
+        if let Some(length) = attribution_length(&lines[at..]) {
+            let (attribution, rest) = lines[at..].split_at(length);
+            let next = rest.iter().find(|line| !line.trim().is_empty());
+            if next.is_some_and(|line| is_quote_line(line)) {
+                at += length;
+                continue;
+            }
+            // Some programs repeat the message without marks. Without a date
+            // or an address this is only a sentence.
+            let is_data = |line: &&str| line.contains(|c: char| c == '@' || c.is_ascii_digit());
+            if attribution.iter().any(is_data) {
+                break;
+            }
+        }
+        kept.push(lines[at]);
+        at += 1;
+    }
 
-    let cutoff = find_cutoff(&lines);
-
-    let kept: Vec<&str> = lines[..cutoff]
-        .iter()
-        .copied()
-        .filter(|line| !is_quote_line(line))
-        .collect();
-
+    if let Some(start) = kept.iter().position(|line| is_signature_separator(line)) {
+        let signature = kept[start + 1..].iter();
+        if signature.filter(|line| !line.trim().is_empty()).count() <= MAX_SIGNATURE_LINES {
+            kept.truncate(start);
+        }
+    }
     kept.join("\n").trim().to_string()
 }
 
-fn find_cutoff(lines: &[&str]) -> usize {
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+fn is_signature_separator(line: &str) -> bool {
+    matches!(line.trim(), "--" | "\u{2014}") // em dash
+}
 
-        if is_signature_separator(trimmed) {
-            return i;
-        }
-
-        if is_wrote_marker(trimmed) || is_multiline_wrote_marker(lines, i) {
-            return i;
-        }
-
-        if is_outlook_header_block(lines, i) {
-            return i;
-        }
+/// Number of lines of an `On ... wrote:` at the start of `lines`. Some
+/// programs break it into several lines, and then it must have an address.
+fn attribution_length(lines: &[&str]) -> Option<usize> {
+    if !lines.first()?.trim().starts_with("On ") {
+        return None;
     }
-    lines.len()
-}
-
-fn is_signature_separator(trimmed: &str) -> bool {
-    trimmed == "--" || trimmed == "\u{2014}" // em dash
-}
-
-fn is_wrote_marker(trimmed: &str) -> bool {
-    trimmed.starts_with("On ") && trimmed.ends_with("wrote:")
-}
-
-// Gmail mobile and some clients wrap "On ... wrote:" across multiple lines.
-fn is_multiline_wrote_marker(lines: &[&str], i: usize) -> bool {
-    let trimmed = lines[i].trim();
-    if !trimmed.starts_with("On ") {
-        return false;
-    }
-    let end = (i + 4).min(lines.len());
-    let block = &lines[i..end];
-    let ends_with_wrote = block.iter().any(|line| line.trim().ends_with("wrote:"));
-    // Require an address-like token somewhere in the block so a normal
-    // sentence that merely starts with "On " and happens to contain a line
-    // ending in "wrote:" isn't mistaken for an attribution header and the
-    // user's real content trimmed away.
-    let has_address = block.iter().any(|line| line.contains('@'));
-    ends_with_wrote && has_address
+    let near = &lines[..lines.len().min(4)];
+    let end = near
+        .iter()
+        .position(|line| line.trim().ends_with("wrote:"))?;
+    let has_address = near[..=end].iter().any(|line| line.contains('@'));
+    (end == 0 || has_address).then_some(end + 1)
 }
 
 fn is_outlook_header_block(lines: &[&str], i: usize) -> bool {
@@ -137,6 +131,30 @@ mod tests {
         let text = "Approved.\n\nFrom: colleague@example.com\nSent: Thursday, January 4, 2026\nTo: me@example.com\nSubject: Budget\n\nOriginal message here.";
         let result = extract_reply(text);
         assert_eq!(result, "Approved.");
+    }
+
+    #[test]
+    fn test_extract_reply_keeps_answers_below_and_between_quotes() {
+        let below = "On Mon, Ann <ann@x.com> wrote:\n\n> Lunch?\n> Ann\n\nYes, at noon.";
+        assert_eq!(extract_reply(below), "Yes, at noon.");
+        let between = "On 1 May Ann wrote:\n> Lunch?\nYes.\n> Where?\nAt home.";
+        assert_eq!(extract_reply(between), "Yes.\nAt home.");
+    }
+
+    #[test]
+    fn test_extract_reply_quote_without_marks_is_cut() {
+        let text = "Yes.\n\nOn 1 May 2026, Ann wrote:\n\nLunch?";
+        assert_eq!(extract_reply(text), "Yes.");
+        let story = "On that day she wrote:\nthe best book.";
+        assert_eq!(extract_reply(story), story);
+    }
+
+    #[test]
+    fn test_extract_reply_long_text_below_dashes_is_not_a_signature() {
+        let long = format!("Part one.\n--\n{}", "Part two.\n".repeat(11));
+        assert_eq!(extract_reply(&long), long.trim());
+        let short = format!("Part one.\n--\n{}", "Street 1\n".repeat(10));
+        assert_eq!(extract_reply(&short), "Part one.");
     }
 
     #[test]

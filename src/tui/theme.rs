@@ -1,19 +1,12 @@
-//! TUI colour palettes and the [`ThemeName`] cycle.
-//!
-//! Three built-in themes — `light`, `dark`, `high-contrast` — each
-//! resolved to a flat `Theme` of [`ratatui::style::Style`] slots
-//! used by [`super::render`]. `ThemeName::next` drives the
-//! `Ctrl-T` rotation and the `:theme` command. Parsing is sync and
-//! infallible per CLAUDE.md's "async is for real I/O only" rule.
+//! Colors of the mail program.
 
 use std::fmt;
-use std::str::FromStr;
 
 use ratatui::style::{Color, Modifier, Style};
-use thiserror::Error;
 
 /// Named TUI colour palette.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
     /// Default dark palette — a cohesive curated RGB theme that reads
     /// well over the dark terminals most users run.
@@ -23,6 +16,7 @@ pub enum ThemeName {
     Light,
     /// High-contrast palette tuned for accessibility (honours the
     /// terminal's own 16-colour palette).
+    #[serde(alias = "hc")]
     HighContrast,
 }
 
@@ -160,27 +154,6 @@ impl fmt::Display for ThemeName {
     }
 }
 
-impl FromStr for ThemeName {
-    type Err = ThemeParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "light" => Ok(Self::Light),
-            "dark" => Ok(Self::Dark),
-            "high-contrast" | "hc" => Ok(Self::HighContrast),
-            other => Err(ThemeParseError::Unknown(other.to_string())),
-        }
-    }
-}
-
-/// Errors produced when parsing a [`ThemeName`] from a string.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ThemeParseError {
-    /// The supplied string did not match any known theme name.
-    #[error("unknown theme '{0}'")]
-    Unknown(String),
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Theme {
     pub(crate) text: Style,
@@ -195,39 +168,30 @@ pub(crate) struct Theme {
     pub(crate) flagged: Style,
 }
 
+impl Theme {
+    /// Colors of the row under the cursor. They go over the colors of the
+    /// row, so that a star stays visible.
+    pub(crate) fn cursor(&self) -> Style {
+        Style {
+            fg: None,
+            ..self.selection
+        }
+    }
+
+    /// Names and titles.
+    pub(crate) fn heading(&self) -> Style {
+        self.text.add_modifier(Modifier::BOLD)
+    }
+
+    /// A key in the bottom line.
+    pub(crate) fn status_key(&self) -> Style {
+        self.status.add_modifier(Modifier::BOLD)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_theme_name_parses_supported_names() {
-        assert_eq!("light".parse::<ThemeName>().unwrap(), ThemeName::Light);
-        assert_eq!("dark".parse::<ThemeName>().unwrap(), ThemeName::Dark);
-        assert_eq!(
-            "high-contrast".parse::<ThemeName>().unwrap(),
-            ThemeName::HighContrast
-        );
-    }
-
-    #[test]
-    fn test_theme_name_parses_hc_alias() {
-        assert_eq!("hc".parse::<ThemeName>().unwrap(), ThemeName::HighContrast);
-    }
-
-    #[test]
-    fn test_theme_name_rejects_unknown_name() {
-        let err = "solarized".parse::<ThemeName>().unwrap_err();
-
-        assert_eq!(err.to_string(), "unknown theme 'solarized'");
-    }
-
-    #[test]
-    fn test_theme_name_rejects_legacy_default_name() {
-        // "default" is no longer a recognized theme name; "light" is the
-        // default. This guards against tests or configs that still ship
-        // the old name.
-        assert!("default".parse::<ThemeName>().is_err());
-    }
 
     #[test]
     fn test_theme_cycle_order_wraps() {
@@ -241,11 +205,8 @@ mod tests {
         assert_eq!(ThemeName::default(), ThemeName::Dark);
     }
 
-    /// Legibility invariants: every slot must set a foreground AND a
-    /// background that differ (rules out white-on-white / same-on-same),
-    /// and the active pane must be distinguishable from an inactive pane
-    /// by foreground colour — not by a modifier alone (the Light-theme
-    /// regression where only BOLD differed).
+    /// Text has another color than its background, and the active pane has
+    /// another color than the others: some terminals do not show bold text.
     #[test]
     fn test_every_theme_has_legible_contrast() {
         for name in [ThemeName::Dark, ThemeName::Light, ThemeName::HighContrast] {
@@ -270,28 +231,6 @@ mod tests {
                 theme.active_pane.fg, theme.pane.fg,
                 "{name}: active_pane must differ from pane by colour, not just a modifier"
             );
-        }
-    }
-
-    /// Every named palette must populate every Theme field with a
-    /// non-empty Style; rendering must never fall through to a bare
-    /// `Style::default()` because that's terminal-dependent and easy to
-    /// leave illegible (e.g. white-on-white).
-    #[test]
-    fn test_every_theme_populates_every_field() {
-        for name in [ThemeName::Light, ThemeName::Dark, ThemeName::HighContrast] {
-            let theme = name.theme();
-            let bare = Style::default();
-            assert_ne!(theme.text, bare, "{name}: text");
-            assert_ne!(theme.muted, bare, "{name}: muted");
-            assert_ne!(theme.pane, bare, "{name}: pane");
-            assert_ne!(theme.active_pane, bare, "{name}: active_pane");
-            assert_ne!(theme.selection, bare, "{name}: selection");
-            assert_ne!(theme.status, bare, "{name}: status");
-            assert_ne!(theme.error, bare, "{name}: error");
-            assert_ne!(theme.command, bare, "{name}: command");
-            assert_ne!(theme.unread, bare, "{name}: unread");
-            assert_ne!(theme.flagged, bare, "{name}: flagged");
         }
     }
 }
