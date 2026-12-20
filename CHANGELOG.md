@@ -28,6 +28,8 @@ release.
   over MCP.
 - Files: go to the next one, save all of them, drop files into the composer, and
   remove one of them.
+- The mail program tells the terminal that an agent waits for you (OSC 7501), so
+  that the terminal can mark the tab or show a notification.
 - `postblox watch`, `postblox doctor`, `postblox stop`.
 - `just test-mail-server`: tests against Dovecot and a small SMTP server.
 

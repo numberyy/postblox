@@ -85,6 +85,12 @@ the sender that you read the mail.
 
 To attach files, press `ctrl-a` in the composer, or drop them on the terminal.
 
+When an agent waits for your approval, postblox rings the bell. It also tells the
+terminal with the [Program Status
+Protocol](https://superlogical.com/rex/docs/build/program-status). A terminal that
+knows it, such as kitty 0.50, can mark the tab or show a notification. The message
+has the name of the agent and not the content of the mail.
+
 ## For agents
 
 `postblox setup claude` and `postblox setup codex` add the MCP server to your

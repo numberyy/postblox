@@ -454,9 +454,14 @@ impl App {
         self.accounts.as_ref().is_some_and(Vec::is_empty)
     }
 
-    pub(super) fn waiting_approvals(&self) -> usize {
+    /// The requests of agents that the person did not decide.
+    pub(super) fn waiting(&self) -> impl Iterator<Item = &Approval> {
         let approvals = self.approvals.items.iter();
-        approvals.filter(|approval| is_waiting(approval)).count()
+        approvals.filter(|approval| is_waiting(approval))
+    }
+
+    pub(super) fn waiting_approvals(&self) -> usize {
+        self.waiting().count()
     }
 
     fn call(&mut self, op: Op, then: Then) {
@@ -509,8 +514,10 @@ impl App {
         if is_over {
             self.notice = None;
         }
-        let mut waiting = self.approvals.items.iter().filter(|a| is_waiting(a));
-        if waiting.any(|approval| approval.expires_at <= Utc::now()) {
+        if self
+            .waiting()
+            .any(|request| request.expires_at <= Utc::now())
+        {
             self.stale.insert(Part::Approvals);
         }
         let is_early = |last| self.now.duration_since(last) < REFRESH_TIME;
