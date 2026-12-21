@@ -7,9 +7,6 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
-    groups:
-      cargo:
-        patterns: ["*"]
     commit-message:
       prefix: "chore"
       include: scope
