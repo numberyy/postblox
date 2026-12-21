@@ -27,21 +27,18 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
-use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyEventKind,
-};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use futures::StreamExt;
 use image::RgbImage;
 use ratatui::backend::CrosstermBackend;
 use ratatui::DefaultTerminal;
 use serde_json::Value;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 
 use self::app::{App, Call, Errand, Then};
@@ -61,6 +58,13 @@ const RETRY_TIME: Duration = Duration::from_secs(2);
 
 /// Longest wait for the last save when the program must end.
 const LAST_SAVE_TIME: Duration = Duration::from_secs(5);
+
+/// Longest time of one read of the keys. When the program ends, it waits
+/// for the read.
+const KEY_WAIT: Duration = Duration::from_millis(100);
+
+/// A read of the keys: the next input, or `None` after [`KEY_WAIT`].
+type KeyRead = JoinHandle<std::io::Result<Option<Input>>>;
 
 type Connection = (Client, mpsc::Receiver<Event>);
 
@@ -167,7 +171,9 @@ impl Program {
 
     async fn show(&mut self) -> Result<(), TuiError> {
         let mut terminal = screen()?;
-        let mut input = EventStream::new();
+        // One read at a time, and none while the editor has the terminal:
+        // two programs that read the keys share them.
+        let mut keys: Option<KeyRead> = None;
         let mut hang_up = signal(SignalKind::hangup())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -191,17 +197,14 @@ impl Program {
                     Errand::Open(what) => self.open_outside(&what),
                     Errand::ReadPicture(path) => self.wanted = Some(path),
                     Errand::Editor => {
-                        // Otherwise both programs read the keys.
-                        drop(input);
-                        // The drop wakes the shared reader of crossterm. When
-                        // nothing reads at that time, the next stream gets that
-                        // wake together with the next key, stops at the wake
-                        // and loses the key until one more key comes.
-                        crossterm::event::poll(Duration::ZERO)?;
+                        if let Some(read) = keys.take() {
+                            if let Some(input) = finished(read).await? {
+                                self.take_input(input);
+                            }
+                        }
                         self.edit_text().await?;
-                        input = EventStream::new();
                         // Not `clear`: it asks the terminal where the cursor
-                        // is, and the streams of keys disturb the answer.
+                        // is and waits for the answer.
                         terminal = screen()?;
                         // Ctrl-c in the editor was not for this program.
                         interrupt = signal(SignalKind::interrupt())?;
@@ -231,17 +234,16 @@ impl Program {
 
             must_draw = true;
             let events = self.connection.as_mut().map(|(_, events)| events);
+            let read = keys.get_or_insert_with(|| tokio::task::spawn_blocking(next_input));
             tokio::select! {
-                key = input.next() => {
-                    self.app.now = Instant::now();
-                    match key {
-                        Some(Ok(Input::Key(key))) if key.kind != KeyEventKind::Release => {
-                            self.app.on_key(key);
+                input = read => {
+                    keys = None;
+                    match input.map_err(std::io::Error::other)?? {
+                        Some(input) => {
+                            self.app.now = Instant::now();
+                            self.take_input(input);
                         }
-                        Some(Ok(Input::Paste(text))) => self.app.on_paste(&text),
-                        Some(Ok(_)) => {}
-                        Some(Err(error)) => return Err(error.into()),
-                        None => return Ok(()),
+                        None => must_draw = false,
                     }
                 }
                 () = ended(&mut hang_up, &mut terminate, &mut interrupt) => return Ok(()),
@@ -285,6 +287,14 @@ impl Program {
                     must_draw = self.app.on_tick();
                 }
             }
+        }
+    }
+
+    fn take_input(&mut self, input: Input) {
+        match input {
+            Input::Key(key) if key.kind != KeyEventKind::Release => self.app.on_key(key),
+            Input::Paste(text) => self.app.on_paste(&text),
+            _ => {}
         }
     }
 
@@ -398,6 +408,20 @@ async fn ended(hang_up: &mut Signal, terminate: &mut Signal, interrupt: &mut Sig
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
+}
+
+/// The next input of the terminal, or `None` when none came in [`KEY_WAIT`].
+fn next_input() -> std::io::Result<Option<Input>> {
+    if crossterm::event::poll(KEY_WAIT)? {
+        crossterm::event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The input of a read that runs.
+async fn finished(read: KeyRead) -> std::io::Result<Option<Input>> {
+    read.await.map_err(std::io::Error::other)?
 }
 
 /// The next event, or never when there is no connection.
