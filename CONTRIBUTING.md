@@ -90,6 +90,27 @@ These are hard rules, not suggestions — a violation is a PR comment.
 - Mock at trait boundaries, not at depth. Tag external/slow tests with
   `#[ignore]` plus a one-line reason.
 
+## Releases
+
+1. Open a PR that sets the new version in `Cargo.toml`: `version` in
+   `[workspace.package]` and the `postblox-mail` requirement. In
+   `CHANGELOG.md`, change `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, add a
+   new empty `## [Unreleased]` above it, and update the links at the end.
+2. After the merge, tag the merge commit on `main` with a signed tag and push
+   the tag:
+
+   ```sh
+   git tag -s vX.Y.Z -m "postblox X.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+3. The `Release` workflow checks the tag, builds the program for Linux and
+   macOS, and then waits. Approve it in the `release` environment. It makes
+   the GitHub release with the files and their attestation, and publishes
+   `postblox-mail` and `postblox` on crates.io.
+
+A version on crates.io stays forever; you can only yank it.
+
 ## Licensing your contribution
 
 Unless you explicitly state otherwise, any contribution intentionally

@@ -1,12 +1,12 @@
 [package]
 name = "postblox-mail"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Framework-free email parsing, reply, and MIME building for postblox."
+description = "Reads and builds mail for postblox. Its API can change in any version."
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+include = ["/src", "/tests", "/LICENSE-*"]
 
 [dependencies]
 chrono = { workspace = true }

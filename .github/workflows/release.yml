@@ -1,0 +1,199 @@
+name: Release
+
+# A tag such as v0.2.0 on a commit of main makes a release: a program for each
+# platform on the GitHub release, and both crates on crates.io. The publish job
+# waits for an approval in the "release" environment, because a version on
+# crates.io stays forever. A pull request that changes the build runs the jobs
+# before it, so that a broken build shows before the tag.
+#
+# crates.io trusts this file by its name: rename it there too.
+
+on:
+  push:
+    # Only X.Y.Z: a pre-release such as v0.2.0-rc.1 starts nothing.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/postblox-mail/Cargo.toml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Check the tag
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "postblox") | .version')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::the tag $TAG and the version $version in Cargo.toml are not the same"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tag $TAG is not on main"
+            exit 1
+          fi
+      - name: Take the release notes from CHANGELOG.md
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v heading="## [${TAG#v}]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && (/^## / || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for ${TAG#v}"
+            exit 1
+          fi
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+      - run: cargo package --workspace --locked
+
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl makes one static program that works on every Linux.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      # No cache: a release is built only from the tagged source.
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Pack the program
+        run: |
+          name="postblox-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/postblox" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE \
+            "dist/$name/"
+          "dist/$name/postblox" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    if: github.ref_type == 'tag'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # crates.io and the attestation
+      attestations: write # the attestation
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+      - working-directory: dist
+        run: sha256sum -- *.tar.gz > SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      # Each step does only what an earlier run did not do, so that a failed run
+      # can run again.
+      - name: Make a draft release with the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$is_draft" in
+            none)
+              gh release create "$TAG" dist/* --draft --verify-tag \
+                --title "postblox ${TAG#v}" --notes-file notes.md ;;
+            true)
+              gh release upload "$TAG" dist/* --clobber ;;
+          esac
+      - name: Find the crates that are not on crates.io
+        id: crates
+        run: |
+          missing=""
+          for crate in postblox-mail postblox; do
+            status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+              --user-agent "postblox release (github.com/numberyy/postblox)" \
+              "https://crates.io/api/v1/crates/$crate/${TAG#v}")
+            case "$status" in
+              200) ;;
+              404) missing="$missing $crate" ;;
+              *) echo "::error::crates.io answered $status for $crate"; exit 1 ;;
+            esac
+          done
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+      - if: steps.crates.outputs.missing != ''
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - if: steps.crates.outputs.missing != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          MISSING: ${{ steps.crates.outputs.missing }}
+        run: |
+          for crate in $MISSING; do
+            cargo publish --package "$crate" --locked
+          done
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --draft=false --latest
