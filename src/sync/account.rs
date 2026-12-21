@@ -208,7 +208,10 @@ impl AccountTask {
 
     async fn reconnect_forever(&mut self) {
         let mut wait = self.config.first_retry;
+        // The time of the retry, when a command started the attempt before it.
+        let mut planned_retry: Option<Instant> = None;
         loop {
+            let planned = planned_retry.take();
             self.report(SyncStatus::Syncing, None).await;
             let started = Instant::now();
             let mut reached = Reached::Nothing;
@@ -238,24 +241,31 @@ impl AccountTask {
                 // Servers lock an account after many wrong passwords.
                 wait = self.config.last_retry;
             }
-            // A server that refused the login, for a password or because it
-            // is busy, does not get another one before the wait is over.
+            // A command starts an attempt at once, so that a server that is
+            // ready again is used. A server that refused the login, for a
+            // password or because it is busy, gets only one such login in each
+            // wait. Then the commands are refused until the wait is over.
             let is_refused = reached == Reached::Nothing
                 && matches!(
                     error,
                     SyncError::Imap(ImapError::Auth(_) | ImapError::Refused(_))
                 );
-            let retry = tokio::time::sleep(wait);
+            let (retry_at, can_start_early) = match planned {
+                Some(retry_at) if is_refused => (retry_at, false),
+                _ => (Instant::now() + wait, true),
+            };
+            let retry = tokio::time::sleep_until(retry_at);
             tokio::pin!(retry);
             loop {
                 tokio::select! {
                     command = self.commands.recv() => match command {
-                        Some(command) if is_refused => {
-                            command.refuse(SyncError::NotConnected(text.clone()));
+                        Some(command) if can_start_early => {
+                            self.work.commands.push_back(command);
+                            planned_retry = Some(retry_at);
+                            break;
                         }
                         Some(command) => {
-                            self.work.commands.push_back(command);
-                            break;
+                            command.refuse(SyncError::NotConnected(text.clone()));
                         }
                         None => return,
                     },

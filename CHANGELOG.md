@@ -85,20 +85,21 @@ release.
   between them, which cost three round trips.
 - To mark 500 messages as read takes about 40 % less time. The local copy changes
   in one transaction for each folder, not in one for each message.
-- A new message in a folder of 5,000 is synced in about a third of the time. When
-  the server tells what changed (`CONDSTORE`), the account reads only those
+- A new message in a folder of 5,000 is synced in about a quarter of the time.
+  When the server tells what changed (`CONDSTORE`), the account reads only those
   messages from the database, not all messages of the folder.
-- During a download of mail with big files, your changes wait less for the
-  database: about 4 ms, not 30 ms, with files of 4 MiB. The files are written
-  before the transaction, not in it.
+- During a download of mail with big files of 4 MiB, your changes wait about a
+  tenth as long for the database. The files are written before the
+  transaction, not in it.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
 
 - After the server refused a login, each change that you or an agent asked for
   logged in again at once, and servers lock an account after many failed
-  logins. Now such a change gets the reason of the refusal at once, and the
-  next login waits for the time of the retry.
+  logins. Now the first such change logs in one time, so that a server that is
+  ready again, such as a bridge that started, is used at once. Until the time of
+  the retry, the other changes get the reason of the refusal.
 - The first key after the editor of the mail program did nothing until one more
   key came.
 - Reading mail into postblox marked it as read on the server.

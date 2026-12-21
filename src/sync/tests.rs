@@ -595,7 +595,7 @@ fn slow_retry() -> SyncConfig {
 }
 
 #[tokio::test]
-async fn test_commands_after_a_refused_login_are_refused_until_the_next_attempt() {
+async fn test_commands_after_a_refused_login_get_one_early_login_in_the_wait() {
     for refusal in ["the bridge starts", "[UNAVAILABLE] try later"] {
         let lab = Lab::with_config(slow_retry()).await;
         lab.server.state().password = "other".into();
@@ -610,8 +610,21 @@ async fn test_commands_after_a_refused_login_are_refused_until_the_next_attempt(
             };
             assert!(text.contains(refusal), "{text}");
         }
-        assert_eq!(lab.server.state().logins, 1, "{refusal}");
+        assert_eq!(lab.server.state().logins, 2, "{refusal}");
     }
+}
+
+#[tokio::test]
+async fn test_command_after_a_refused_login_logs_in_when_the_server_is_ready() {
+    let lab = Lab::with_config(slow_retry()).await;
+    lab.server.state().password = "other".into();
+    lab.server.state().login_refusal = "the bridge starts";
+    lab.sync.start(lab.account).await;
+    until(|| async { lab.status().await.0 == SyncStatus::Error }).await;
+
+    lab.server.state().password = "pass".into();
+    lab.request(|reply| Command::Sync { reply }).await.unwrap();
+    assert_eq!(lab.server.state().logins, 2);
 }
 
 #[tokio::test]
