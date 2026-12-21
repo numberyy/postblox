@@ -40,6 +40,8 @@ struct FakeSmtp {
     failure: Mutex<Option<SmtpError>>,
     /// When set, a submission waits for a permit.
     gate: Mutex<Option<Arc<Notify>>>,
+    /// Fires when a submission begins to wait at the gate.
+    started: Notify,
 }
 
 impl FakeSmtp {
@@ -69,6 +71,7 @@ impl SmtpSubmitter for FakeSmtp {
     async fn submit(&self, submission: Submission) -> Result<(), SmtpError> {
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
+            self.started.notify_one();
             gate.notified().await;
         }
         if let Some(error) = self.failure.lock().unwrap().clone() {
@@ -758,12 +761,7 @@ async fn test_message_goes_out_after_the_time_and_can_not_be_stopped_then() {
     *lab.smtp.gate.lock().unwrap() = Some(gate.clone());
     let draft = lab.draft(&lab.owner, "ann@example.com").await;
     let late = async {
-        while !lab.daemon.held.lock().await.contains_key(&draft) {
-            tokio::task::yield_now().await;
-        }
-        while lab.daemon.held.lock().await.contains_key(&draft) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        lab.smtp.started.notified().await;
         let stop = Op::SendStop { draft_id: draft };
         assert_eq!(code(lab.owner::<Value>(stop).await), ErrorCode::Conflict);
         gate.notify_one();

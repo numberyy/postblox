@@ -214,11 +214,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_orders_by_created_at() {
+    async fn test_list_orders_oldest_first() {
         let pool = crate::db::test_pool().await;
         let a = create(&pool, &sample("first@x.com")).await.unwrap();
-        // strftime resolution is ms so a tiny pause keeps determinism
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let b = create(&pool, &sample("second@x.com")).await.unwrap();
         let listed = list(&pool).await.unwrap();
         assert_eq!(listed.len(), 2);

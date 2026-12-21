@@ -25,11 +25,11 @@ use crate::models::{
 /// One download step ends at this size, so that commands do not wait long and
 /// little work is lost with the connection.
 const STEP_BYTES: u64 = 2 * 1024 * 1024;
-const STEP_MESSAGES: usize = 100;
+pub(super) const STEP_MESSAGES: usize = 100;
 
 /// Most rows that one transaction changes and that one event names, so that
 /// other work on the database does not wait long.
-const CHUNK: usize = 500;
+pub(super) const CHUNK: usize = 500;
 
 /// What changed in a folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

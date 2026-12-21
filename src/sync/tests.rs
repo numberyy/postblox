@@ -8,6 +8,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
+use super::folder::{CHUNK, STEP_MESSAGES};
 use super::{Command, CredentialSource, SyncConfig, SyncError, SyncManager};
 use crate::auth::MailCredential;
 use crate::db::messages::message_summary_cols;
@@ -554,10 +555,11 @@ async fn test_wrong_password_stops_until_the_account_is_started_again() {
     let lab = Lab::new().await;
     lab.server.state().password = "other".into();
     lab.sync.start(lab.account).await;
-    let sync = |reply| Command::Sync { reply };
-    let refused = lab.request(sync).await;
-    assert!(matches!(refused, Err(SyncError::NotConnected(_))));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..2 {
+        let refused = lab.request(|reply| Command::Sync { reply }).await;
+        assert!(matches!(refused, Err(SyncError::NotConnected(_))));
+    }
+    // A task that tries again logs in before it answers the second request.
     assert_eq!(lab.server.state().logins, 1, "no more attempts");
     let (status, error) = lab.status().await;
     assert_eq!(status, SyncStatus::Error);
@@ -655,19 +657,20 @@ async fn test_message_that_gets_a_label_is_announced_once() {
 #[tokio::test]
 async fn test_many_flag_changes_arrive_in_parts() {
     let lab = Lab::new().await;
-    for n in 1..=700 {
+    let total = CHUNK + 200;
+    for n in 1..=total {
         lab.server
             .state()
             .deliver("INBOX", mail(&format!("{n}@x"), "", ""));
     }
     lab.start().await;
     let mut updates = Listener::new(&lab.hub, Topic::MailUpdated);
-    for uid in 1..=700 {
-        lab.server.state().flag("INBOX", uid, &["\\Seen"]);
+    for uid in 1..=total {
+        lab.server.state().flag("INBOX", uid as u32, &["\\Seen"]);
     }
     let report = lab.request(|reply| Command::Sync { reply }).await.unwrap();
-    assert_eq!(report.updated, 700);
-    for expected in [500, 200] {
+    assert_eq!(report.updated, total as u64);
+    for expected in [CHUNK, 200] {
         let update = updates.next().await;
         assert_eq!(update["flags"].as_array().unwrap().len(), expected);
     }
@@ -677,7 +680,8 @@ async fn test_many_flag_changes_arrive_in_parts() {
 #[tokio::test]
 async fn test_interrupted_first_download_goes_on_and_shows_the_newest_mail_first() {
     let lab = Lab::new().await;
-    for n in 1..=250 {
+    let (step, total) = (STEP_MESSAGES as u64, 2 * STEP_MESSAGES as u64 + 50);
+    for n in 1..=total {
         lab.server
             .state()
             .deliver("INBOX", mail(&format!("{n}@x"), "", ""));
@@ -687,18 +691,21 @@ async fn test_interrupted_first_download_goes_on_and_shows_the_newest_mail_first
     let first = progress.next().await;
     assert_eq!(
         (&first["added"], &first["remaining"]),
-        (&100.into(), &150.into())
+        (&step.into(), &(total - step).into())
     );
-    assert_eq!(lab.list("INBOX").await[0].1, 250);
+    assert_eq!(lab.list("INBOX").await[0].1, total as i64);
     lab.sync.stop(lab.account).await;
 
     let before = lab.list("INBOX").await.len() as u64;
     lab.sync.start(lab.account).await;
     let next = progress.next().await;
-    let total = next["added"].as_u64().unwrap() + next["remaining"].as_u64().unwrap();
-    assert!(total <= 150 && before >= 100, "{total} after {before}");
+    let left = next["added"].as_u64().unwrap() + next["remaining"].as_u64().unwrap();
+    assert!(
+        left <= total - step && before >= step,
+        "{left} after {before}"
+    );
     lab.settle().await;
-    assert_eq!(lab.list("INBOX").await.len(), 250);
+    assert_eq!(lab.list("INBOX").await.len() as u64, total);
 }
 
 #[tokio::test]

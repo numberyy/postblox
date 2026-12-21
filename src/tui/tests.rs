@@ -245,6 +245,22 @@ impl Lab {
         assert!(screen.contains(text), "{text:?} is not in\n{screen}");
     }
 
+    /// Checks that a row shows `value` after `label` and spaces, so that the
+    /// width of a column does not matter.
+    #[track_caller]
+    fn sees_row(&mut self, label: &str, value: &str) {
+        let screen = self.screen();
+        let is_row = |row: &str| {
+            row.match_indices(label)
+                .any(|(start, _)| row[start + label.len()..].trim_start().starts_with(value))
+        };
+        let has_row = screen.lines().any(is_row);
+        assert!(
+            has_row,
+            "no row shows {label:?} then {value:?} in\n{screen}"
+        );
+    }
+
     #[track_caller]
     fn change(&mut self) -> Change {
         match self.pop() {
@@ -365,7 +381,7 @@ pub(super) fn draft(account: AccountId, to: &str) -> DraftView {
 fn test_list_shows_mail_and_reader_opens_it() {
     let mut lab = Lab::new(&["One", "Two"]);
     lab.sees("From One");
-    lab.sees("Two  snippet Two");
+    lab.sees_row("Two", "snippet Two");
     lab.press("j");
     lab.key(KeyCode::Enter);
     lab.sees("body Two");
@@ -579,10 +595,10 @@ fn test_new_request_does_not_move_the_cursor_to_another_request() {
     let mut lab = Lab::new(&[]);
     lab.approvals = vec![approval("codex", "First"), approval("codex", "Second")];
     lab.press("Aj");
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
     lab.approvals.insert(0, approval("codex", "Third"));
     lab.event(Topic::ApprovalRequested, Value::Null);
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
 }
 
 #[test]
@@ -593,7 +609,7 @@ fn test_cursor_leaves_a_decided_request_when_a_new_one_waits() {
     lab.approvals[0].state = ApprovalState::Done;
     lab.approvals.push(approval("codex", "Second"));
     lab.event(Topic::ApprovalRequested, Value::Null);
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
 }
 
 #[test]
@@ -663,7 +679,7 @@ fn test_message_is_sent_only_after_the_question() {
     let mut lab = Lab::new(&[]);
     lab.press("cann@example.com");
     lab.key(KeyCode::Enter);
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
     lab.control('x');
     let view = lab.reply_draft("ann@example.com");
     for text in [
@@ -833,7 +849,7 @@ fn test_message_can_be_stopped_and_opens_again() {
     assert!(matches!(lab.calls.last().unwrap().op, Op::DraftGet { id } if id == view.draft.id));
     lab.reply(Ok(serde_json::to_value(&view).unwrap()));
     lab.sees("It was not sent. Here is the draft");
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
 
     lab.event(Topic::SendHeld, hold);
     lab.sees("ctrl-z stops it");
@@ -983,7 +999,7 @@ fn test_late_answer_does_not_replace_what_the_person_does_now() {
     lab.press("cann@example.com");
     let answer = lab.read(&late.op).unwrap();
     lab.app.on_answer(late.then, Ok(answer));
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
     lab.key(KeyCode::Esc);
     lab.reply_draft("ann@example.com");
 
@@ -1099,7 +1115,14 @@ fn test_rule_allows_what_the_request_needs() {
     lab.sees("It is for later requests");
     lab.press("ja");
     lab.sees("allow send to ann@example.com,bob@example.com,hidden@example.com by");
-    lab.sees("│ codex ");
+    lab.key(KeyCode::Enter);
+    let Some(Op::RuleCreate { rule }) = lab.pop() else {
+        panic!("expected a rule");
+    };
+    let addresses = "ann@example.com,bob@example.com,hidden@example.com";
+    assert_eq!(rule.addresses.as_deref(), Some(addresses));
+    assert_eq!(rule.agent.as_deref(), Some("codex"));
+    assert_eq!((rule.action, rule.effect), (Action::Send, Effect::Allow));
 }
 
 #[test]
@@ -1199,7 +1222,7 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.hits[0].message.account_id = other.id;
     lab.key(KeyCode::Enter);
     lab.press("c");
-    lab.sees("From     other@example.com");
+    lab.sees_row("From", "other@example.com");
 }
 
 /// One open message with these files and this number of links.
@@ -1251,14 +1274,14 @@ fn reply_file(lab: &mut Lab, text: Option<&str>) {
 #[test]
 fn test_head_of_a_message_names_its_files_and_links() {
     let mut lab = with_files(&["a.txt"]);
-    lab.sees("Files  a.txt (5 B)  see it: o");
+    lab.sees_row("Files", "a.txt (5 B)  see it: o");
     assert!(!lab.screen().contains("Links"));
     let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut lab = with_contents(&names, 3);
     lab.sees("5.txt (5 B)");
     lab.sees("and 2 more  see them: o  save all: S");
-    lab.sees("Links  3  open: l");
+    lab.sees_row("Links", "3  open: l");
     assert!(!lab.screen().contains("6.txt"));
 }
 
@@ -1269,12 +1292,12 @@ fn test_files_of_a_message_are_seen_one_after_the_other() {
     lab.sees("b.txt");
     lab.key(KeyCode::Enter);
     reply_file(&mut lab, Some("first text"));
-    lab.sees("1 of 2  a.txt");
+    lab.sees_row("1 of 2", "a.txt");
     lab.press("p");
     lab.sees("There is no other file");
     lab.press("n");
     reply_file(&mut lab, Some("second text"));
-    lab.sees("2 of 2  b.txt");
+    lab.sees_row("2 of 2", "b.txt");
     lab.sees("second text");
     lab.press("n");
     assert!(lab.calls.is_empty());
@@ -1377,7 +1400,7 @@ fn test_link_opens_only_after_its_address_was_shown() {
 #[test]
 fn test_mail_link_starts_a_message_and_no_link_says_so() {
     let mut lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
-    lab.sees("To       help@a.example");
+    lab.sees_row("To", "help@a.example");
     let mut lab = with_files(&[]);
     lab.press("l");
     lab.sees("This message has no links");
@@ -1518,14 +1541,14 @@ fn test_dropped_files_are_attached_and_one_can_be_removed() {
     lab.press("c");
     lab.app.on_paste(&format!("{root}/a.txt '{root}/b c.txt'"));
     lab.sees("Attached: a.txt, b c.txt. Remove: ctrl-r");
-    lab.sees("Files    2: a.txt, b c.txt");
+    lab.sees_row("Files", "2: a.txt, b c.txt");
     lab.app.on_paste("ann@example.com");
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
     lab.control('r');
     lab.sees("Remove a file");
     lab.key(KeyCode::Enter);
     // The end of the row: no other file follows.
-    lab.sees("Files    b c.txt  ");
+    lab.sees_row("Files", "b c.txt  ");
     // The last file goes without a question, and then there is none.
     lab.control('r');
     lab.control('r');
@@ -1534,8 +1557,8 @@ fn test_dropped_files_are_attached_and_one_can_be_removed() {
     lab.control('a');
     lab.app.on_paste(&format!("{root}/b\\ c.txt"));
     lab.key(KeyCode::Enter);
-    lab.sees("Files    b c.txt  ");
-    lab.sees("To       ann@example.com");
+    lab.sees_row("Files", "b c.txt  ");
+    lab.sees_row("To", "ann@example.com");
 }
 
 #[test]

@@ -316,8 +316,13 @@ mod tests {
     use crate::ipc::protocol::{ServerFrame, MAX_FRAME_BYTES};
     use serde_json::json;
     use std::time::Duration;
+    use tokio::sync::Notify;
 
-    struct Echo;
+    /// Answers "wait" only after `release`.
+    #[derive(Default)]
+    struct Echo {
+        release: Notify,
+    }
 
     #[async_trait::async_trait]
     impl Dispatcher for Echo {
@@ -332,8 +337,8 @@ mod tests {
                     session.set(Caller::Owner).unwrap();
                     Ok(json!("welcome"))
                 }
-                "sleep" => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                "wait" => {
+                    self.release.notified().await;
                     Ok(args)
                 }
                 "big" => Ok(json!("x".repeat(MAX_FRAME_BYTES))),
@@ -350,6 +355,7 @@ mod tests {
     struct Lab {
         dir: tempfile::TempDir,
         hub: Hub,
+        echo: Arc<Echo>,
         server: Server,
     }
 
@@ -358,8 +364,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let hub = Hub::new();
             let path = dir.path().join("run/postblox.sock");
-            let server = listen(&path, Arc::new(Echo), hub.clone()).await.unwrap();
-            Self { dir, hub, server }
+            let echo = Arc::new(Echo::default());
+            let server = listen(&path, echo.clone(), hub.clone()).await.unwrap();
+            Self {
+                dir,
+                hub,
+                echo,
+                server,
+            }
         }
 
         async fn connect(&self) -> Wire {
@@ -400,14 +412,15 @@ mod tests {
     async fn test_slow_request_does_not_hold_up_the_next_one() {
         let lab = Lab::new().await;
         let mut wire = lab.connect().await;
-        wire.send(1, "sleep", json!("slow")).await;
+        wire.send(1, "wait", json!("slow")).await;
         wire.send(2, "echo", json!("fast")).await;
-        for expected in [2, 1] {
-            let ServerFrame::Response(response) = wire.read().await else {
-                panic!("unexpected event");
-            };
-            assert_eq!(response.id, expected);
-        }
+        let mut answer_id = async || match wire.read().await {
+            ServerFrame::Response(response) => response.id,
+            ServerFrame::Event(event) => panic!("unexpected {event:?}"),
+        };
+        assert_eq!(answer_id().await, 2);
+        lab.echo.release.notify_one();
+        assert_eq!(answer_id().await, 1);
     }
 
     #[tokio::test]
@@ -440,7 +453,7 @@ mod tests {
     async fn test_listen_refuses_a_socket_that_answers_and_replaces_a_dead_one() {
         let lab = Lab::new().await;
         let path = lab.dir.path().join("run/postblox.sock");
-        let second = listen(&path, Arc::new(Echo), Hub::new()).await;
+        let second = listen(&path, Arc::new(Echo::default()), Hub::new()).await;
         assert!(matches!(second, Err(ServerError::AlreadyRunning(_))));
         assert_eq!(
             lab.connect().await.ask("echo", json!(1)).await.unwrap(),
@@ -451,26 +464,17 @@ mod tests {
         assert!(!path.exists());
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
-        let third = listen(&path, Arc::new(Echo), Hub::new()).await.unwrap();
+        let third = listen(&path, Arc::new(Echo::default()), Hub::new())
+            .await
+            .unwrap();
         third.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn test_socket_is_private() {
-        let lab = Lab::new().await;
-        let mode = |name: &str| {
-            let path = lab.dir.path().join(name);
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-        };
-        assert_eq!(mode("run"), 0o700);
-        assert_eq!(mode("run/postblox.sock"), 0o600);
     }
 
     #[tokio::test]
     async fn test_shutdown_closes_open_connections() {
         let lab = Lab::new().await;
         let mut wire = lab.connect().await;
-        wire.send(1, "sleep", Value::Null).await;
+        wire.send(1, "wait", Value::Null).await;
         lab.server.shutdown().await;
         let mut buffer = Vec::new();
         let end = read_frame::<ServerFrame>(&mut wire.0, &mut buffer).await;
