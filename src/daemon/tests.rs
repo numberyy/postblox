@@ -8,11 +8,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 
-use super::agent::FIRST_CHECKED;
 use super::{Daemon, Services};
 use crate::auth::MailCredential;
 use crate::config::AgentsConfig;
-use crate::db::{self, rules::NewRule, search::SearchHit};
+use crate::db::search::{SearchHit, FIRST_CHECKED};
+use crate::db::{self, rules::NewRule};
 use crate::imap::fake::FakeServer;
 use crate::ipc::{hub::HubEvent, Dispatcher, ErrorCode, Hub, RpcError, Session, Topic};
 use crate::mail::{links::Link, parser::parse, unsubscribe::Unsubscribe, ReplyKind};
@@ -1276,6 +1276,48 @@ async fn test_search_finds_what_is_older_than_much_hidden_mail() {
 }
 
 #[tokio::test]
+async fn test_search_past_the_first_checked_hits_gives_the_visible_rows() {
+    // Every eighth message is visible, so the newest 200 have only 25 of them.
+    let mails: Vec<String> = (0..FIRST_CHECKED + 30)
+        .map(|number| match number % 8 {
+            0 => mail(&format!("shown {number}"), "", "word"),
+            _ => mail(&format!("salary {number}"), "", "word"),
+        })
+        .collect();
+    let lab = Lab::new(&mails).await;
+    let rule = NewRule {
+        agent: Some("codex".into()),
+        account_id: None,
+        action: Action::Read,
+        effect: Effect::Deny,
+        addresses: None,
+        subject: Some("salary".into()),
+    };
+    let _: Value = lab.owner(Op::RuleCreate { rule }).await.unwrap();
+    // An agent without the rule finds the same rows with a plain search.
+    let other = Session::new();
+    let open = Op::SessionOpen {
+        role: Role::Agent,
+        name: "other".into(),
+        version: "0".into(),
+    };
+    let _: Value = lab.call(&other, &open).await.unwrap();
+
+    for (offset, next) in [(15, Some(json!(25))), (20, None)] {
+        let page = lab.agent(search("word", 10, offset)).await.unwrap();
+        let only_visible = search("word -salary", 10, offset);
+        let only_visible: Value = lab.call(&other, &only_visible).await.unwrap();
+        assert_eq!(page, only_visible);
+        assert_eq!(page.get("next_offset"), next.as_ref());
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), if next.is_some() { 10 } else { 9 });
+        assert!(items
+            .iter()
+            .all(|row| row["subject"].as_str().unwrap().starts_with("shown")));
+    }
+}
+
+#[tokio::test]
 async fn test_agent_does_not_change_drafts_of_the_person() {
     let lab = Lab::new(&[]).await;
     let mine = lab.draft(&lab.owner, "ann@example.com").await;
@@ -1591,8 +1633,6 @@ async fn test_links_of_html_mail_reach_the_person_and_the_agent() {
     let links: Vec<Link> = lab.owner(Op::MessageLinks { id: one }).await.unwrap();
     let urls: Vec<&str> = links.iter().map(|link| link.url.as_str()).collect();
     assert_eq!(urls, ["https://a.example/ok?t=1", "https://b.example/"]);
-    let view: MessageView = lab.owner(Op::MessageGet { id: one }).await.unwrap();
-    assert_eq!(view.link_count, 2);
     let links: Vec<Link> = lab.owner(Op::MessageLinks { id: two }).await.unwrap();
     assert!(links.is_empty());
 }

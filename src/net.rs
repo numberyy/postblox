@@ -235,7 +235,15 @@ pub async fn connect_tcp(server: &MailServer) -> Result<TcpStream, NetError> {
     )
     .await
     {
-        Ok(stream) => Ok(stream?),
+        Ok(stream) => {
+            let stream = stream?;
+            // A command goes out in several small writes and the answer must
+            // come before the next one. With Nagle's algorithm, each write
+            // after the first waits for the delayed ACK of the server: about
+            // 40 ms for each command.
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        }
         Err(_) => Err(NetError::Timeout("connect")),
     }
 }
@@ -486,5 +494,14 @@ mod tests {
         let mut target = server("127.0.0.1", TransportSecurity::Plain);
         target.port = port;
         assert!(matches!(connect_tcp(&target).await, Err(NetError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn test_connect_tcp_sends_small_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut target = server("127.0.0.1", TransportSecurity::Plain);
+        target.port = listener.local_addr().unwrap().port();
+        let stream = connect_tcp(&target).await.unwrap();
+        assert!(stream.nodelay().unwrap());
     }
 }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::sight::Sight;
 use super::{changes, policy, reply, Daemon};
-use crate::db::search::{Query, SearchHit, MAX_HITS};
+use crate::db::search::{Query, SearchHit, FIRST_CHECKED, MAX_HITS};
 use crate::db::{self, sql_query};
 use crate::ipc::{Caller, RpcError, Topic};
 use crate::mail::links::{self, Link};
@@ -29,9 +29,6 @@ const MAX_ROWS: i64 = 100;
 /// a rule hides, so an agent does not.
 const FALSE_SENDER: &str = "this sender looks like somebody whom the person knows, but it has \
     another address; tell the person before you trust it or answer";
-
-/// Hits that a search compares with the rules before it reads all of them.
-pub(super) const FIRST_CHECKED: i64 = 200;
 
 /// Most messages of one read.
 const MAX_MESSAGES: usize = 50;
@@ -320,12 +317,12 @@ impl Daemon {
         limit: i64,
         offset: i64,
     ) -> Result<Value, RpcError> {
-        let accounts = self.accounts(caller, account).await?;
+        let sight = self.sight(caller).await?;
+        let accounts = sight.accounts_named(account)?;
         let has_many = accounts.len() > 1;
         let mut query = Query::parse(query).map_err(RpcError::bad_args)?;
         query.accounts = Some(accounts.iter().map(|account| account.id).collect());
         let limit = limit.clamp(1, MAX_ROWS);
-        let sight = self.sight(caller).await?;
         let (mut hits, is_complete) = match sight.has_gaps() {
             true => self.visible_hits(&sight, &query, limit + 1, offset).await?,
             false => {
@@ -390,21 +387,26 @@ impl Daemon {
         offset: i64,
     ) -> Result<(Vec<SearchHit>, bool), RpcError> {
         let wanted = offset.max(0).saturating_add(limit);
-        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut visible: Vec<MessageId> = Vec::new();
         let mut is_complete = false;
-        // Mostly the first part is enough. Each part costs a complete search,
-        // so there are only two.
-        for (start, count) in [(0, FIRST_CHECKED), (FIRST_CHECKED, MAX_HITS)] {
-            let page = db::search::search(&self.pool, query, count, start).await?;
-            is_complete = (page.len() as i64) < count;
-            hits.extend(page.into_iter().filter(|hit| sight.sees(&hit.message)));
-            is_complete |= hits.len() as i64 >= wanted;
+        // Mostly the first outlines are enough. Each pass sorts all matches,
+        // so there are only two. The second one reads the first outlines
+        // again, so that both come from one state of the mail.
+        for count in [FIRST_CHECKED, FIRST_CHECKED + MAX_HITS] {
+            let outlines = db::search::outlines(&self.pool, query, count).await?;
+            is_complete = (outlines.len() as i64) < count;
+            let seen = outlines
+                .into_iter()
+                .filter(|outline| sight.sees_outline(outline));
+            visible = seen.map(|outline| outline.id).collect();
+            is_complete |= visible.len() as i64 >= wanted;
             if is_complete {
                 break;
             }
         }
-        let shown = hits.into_iter().skip(offset.max(0) as usize);
-        Ok((shown.take(limit as usize).collect(), is_complete))
+        let shown = visible.into_iter().skip(offset.max(0) as usize);
+        let shown: Vec<MessageId> = shown.take(limit as usize).collect();
+        Ok((db::search::hits(&self.pool, &shown).await?, is_complete))
     }
 
     async fn read_for_agent(

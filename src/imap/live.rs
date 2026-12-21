@@ -64,25 +64,6 @@ impl ImapConnector for LiveConnector {
     }
 }
 
-/// A `NO` to a login is a wrong password, unless the server says that it is
-/// only busy (RFC 5530).
-fn login_error(error: ImapError) -> ImapError {
-    match error {
-        ImapError::Refused(message) => {
-            let upper = message.to_ascii_uppercase();
-            let is_busy = ["UNAVAILABLE", "INUSE", "LIMIT", "TOO MANY"]
-                .iter()
-                .any(|word| upper.contains(word));
-            if is_busy {
-                ImapError::Refused(message)
-            } else {
-                ImapError::Auth(message)
-            }
-        }
-        other => other,
-    }
-}
-
 struct LiveSession {
     connection: Connection,
     can_idle: bool,
@@ -117,7 +98,7 @@ impl LiveSession {
                 }
             }
         };
-        login.map_err(login_error)?;
+        login.map_err(ImapError::of_login)?;
 
         let mut capabilities: Vec<String> = Vec::new();
         connection
@@ -659,14 +640,6 @@ mod tests {
         let date = internal_date(" 1-Feb-2026 10:00:00 +0100").unwrap();
         assert_eq!(date.to_rfc3339(), "2026-02-01T09:00:00+00:00");
         assert_eq!(internal_date("yesterday"), None);
-    }
-
-    #[test]
-    fn test_login_error_busy_server_is_not_a_wrong_password() {
-        let busy = login_error(ImapError::Refused("[UNAVAILABLE] try later".into()));
-        assert!(matches!(busy, ImapError::Refused(_)));
-        let wrong = login_error(ImapError::Refused("[AUTHENTICATIONFAILED] no".into()));
-        assert!(matches!(wrong, ImapError::Auth(_)));
     }
 
     /// Answers each command with the next text, after it checks the start of

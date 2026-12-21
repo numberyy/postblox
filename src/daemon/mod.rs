@@ -267,16 +267,7 @@ impl Daemon {
         caller: &Caller,
         name: Option<&str>,
     ) -> Result<Vec<Account>, RpcError> {
-        let mut accounts = self.sight(caller).await?.accounts;
-        if let Some(name) = name {
-            accounts.retain(|account| {
-                account.email.eq_ignore_ascii_case(name) || account.id.to_string() == name
-            });
-            if accounts.is_empty() {
-                return Err(RpcError::not_found(format!("there is no account '{name}'")));
-            }
-        }
-        Ok(accounts)
+        self.sight(caller).await?.accounts_named(name)
     }
 
     /// Whether the caller can see the new message of an event.

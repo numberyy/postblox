@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::{QueryBuilder, Sqlite, SqliteExecutor, SqlitePool, Transaction};
 
-use crate::db::DbError;
+use crate::db::{DbError, MAX_IDS_PER_QUERY};
 use crate::models::{
     AccountId, AddressList, Folder, FolderId, Message, MessageFlags, MessageId, MessageSummary,
     ThreadId,
@@ -12,6 +12,9 @@ use crate::models::{
 /// A message to insert.
 #[derive(Debug, Clone)]
 pub struct NewMessage {
+    /// Id of the message. Sync makes it before the insert, to name the
+    /// directory of the files of the message.
+    pub id: MessageId,
     /// Account of the message.
     pub account_id: AccountId,
     /// Folder of the message.
@@ -112,7 +115,6 @@ pub async fn create(
     executor: impl SqliteExecutor<'_>,
     new: &NewMessage,
 ) -> Result<MessageId, DbError> {
-    let id = MessageId::new();
     sqlx::query(
         "INSERT INTO messages \
          (id, account_id, folder_id, thread_id, uid, message_id_header, in_reply_to, \
@@ -120,7 +122,7 @@ pub async fn create(
           subject, snippet, text_body, html_body, raw_size, flags, internal_date, sent_at) \
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
-    .bind(id)
+    .bind(new.id)
     .bind(new.account_id)
     .bind(new.folder_id)
     .bind(new.thread_id)
@@ -144,7 +146,7 @@ pub async fn create(
     .bind(new.sent_at)
     .execute(executor)
     .await?;
-    Ok(id)
+    Ok(new.id)
 }
 
 /// Look up a message.
@@ -314,24 +316,29 @@ pub async fn relocate(
     Ok(())
 }
 
-/// The messages of a folder that have one of these UIDs.
+/// What sync knows about the messages of a folder that have one of these
+/// UIDs, in no particular order.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlx`] if the query fails.
+/// Returns [`DbError::Sqlx`] if the query or row decode fails.
 pub async fn with_uids(
     pool: &SqlitePool,
     folder_id: FolderId,
     uids: &[u32],
-) -> Result<Vec<MessageId>, DbError> {
-    let mut query = QueryBuilder::new("SELECT id FROM messages WHERE folder_id = ");
-    query.push_bind(folder_id).push(" AND uid IN (");
-    let mut list = query.separated(",");
-    for uid in uids {
-        list.push_bind(uid);
+) -> Result<Vec<StoredUid>, DbError> {
+    let mut found = Vec::new();
+    for chunk in uids.chunks(MAX_IDS_PER_QUERY) {
+        let mut query = QueryBuilder::new("SELECT id, uid, flags FROM messages WHERE folder_id = ");
+        query.push_bind(folder_id).push(" AND uid IN (");
+        let mut list = query.separated(",");
+        for uid in chunk {
+            list.push_bind(uid);
+        }
+        query.push(")");
+        found.extend(query.build_query_as().fetch_all(pool).await?);
     }
-    query.push(")");
-    Ok(query.build_query_scalar().fetch_all(pool).await?)
+    Ok(found)
 }
 
 /// Other folders that have a copy of one of these messages. A server with
@@ -406,6 +413,7 @@ pub async fn delete(
 #[cfg(test)]
 pub(crate) fn test_message(account_id: AccountId, folder_id: FolderId, uid: i64) -> NewMessage {
     NewMessage {
+        id: MessageId::new(),
         account_id,
         folder_id,
         thread_id: None,
@@ -463,8 +471,12 @@ mod tests {
         let stored = get(&pool, id).await.unwrap().unwrap();
         assert_eq!((stored.head.id, stored.head.uid), (id, 1));
         assert_eq!(stored.text_body, message.text_body);
-        assert!(create(&pool, &message).await.is_err());
-        assert!(get(&pool, MessageId::new()).await.unwrap().is_none());
+        let again = NewMessage {
+            id: MessageId::new(),
+            ..message
+        };
+        assert!(create(&pool, &again).await.is_err());
+        assert!(get(&pool, again.id).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -506,7 +518,8 @@ mod tests {
         let stored = create(&pool, &test_message(account, archive, 1))
             .await
             .unwrap();
-        assert_eq!(with_uids(&pool, archive, &[1, 2]).await.unwrap(), [stored]);
+        let found = with_uids(&pool, archive, &[1, 2]).await.unwrap();
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [stored]);
         assert!(with_uids(&pool, archive, &[]).await.unwrap().is_empty());
 
         assert!(relocate(&pool, moved, archive, 1).await.is_err());
@@ -520,6 +533,29 @@ mod tests {
         assert_eq!(uids.len(), 2);
         assert!(uids.contains(&(1, stored)) && uids.contains(&(2, moved)));
         assert_eq!(count_in_folder(&pool, inbox).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_with_uids_more_than_one_query_holds_finds_each_one() {
+        let (pool, account, folder) = setup().await;
+        let total = 2 * MAX_IDS_PER_QUERY as i64 + 1;
+        let mut tx = pool.begin().await.unwrap();
+        for uid in 1..=total {
+            create(&mut *tx, &test_message(account, folder, uid))
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let wanted: Vec<u32> = (2..=total as u32 + 5).collect();
+        let found = with_uids(&pool, folder, &wanted).await.unwrap();
+
+        let mut uids: Vec<u32> = found.iter().map(|message| message.uid).collect();
+        uids.sort_unstable();
+        assert_eq!(uids, (2..=total as u32).collect::<Vec<_>>());
+        assert!(found
+            .iter()
+            .all(|message| message.flags.to_vec().is_empty()));
     }
 
     #[tokio::test]

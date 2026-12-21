@@ -124,6 +124,17 @@ impl Default for SyncConfig {
     }
 }
 
+/// How far a connection came before it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// No login, because the server refused it or was not reached.
+    Nothing,
+    /// The server accepted the login.
+    Login,
+    /// The connection had nothing left to do.
+    Idle,
+}
+
 /// Supplies the credential for each new connection, so that a token can be
 /// renewed and a changed password is used.
 #[async_trait::async_trait]
@@ -197,15 +208,18 @@ impl AccountTask {
 
     async fn reconnect_forever(&mut self) {
         let mut wait = self.config.first_retry;
+        // The time of the retry, when a command started the attempt before it.
+        let mut planned_retry: Option<Instant> = None;
         loop {
+            let planned = planned_retry.take();
             self.report(SyncStatus::Syncing, None).await;
             let started = Instant::now();
-            let mut was_idle = false;
-            let error = guard(self.serve(&mut was_idle))
+            let mut reached = Reached::Nothing;
+            let error = guard(self.serve(&mut reached))
                 .await
                 .unwrap_or_else(Into::into);
             tracing::warn!(account = %self.account, %error, "sync stopped");
-            if was_idle && self.work.is_waited_for() {
+            if reached == Reached::Idle && self.work.is_waited_for() {
                 // The first command after a sleep of the computer finds a dead
                 // connection. It did not run yet, so it gets a new one.
                 continue;
@@ -227,13 +241,38 @@ impl AccountTask {
                 // Servers lock an account after many wrong passwords.
                 wait = self.config.last_retry;
             }
-            tokio::select! {
-                command = self.commands.recv() => match command {
-                    Some(command) => self.work.commands.push_back(command),
-                    None => return,
-                },
-                _ = tokio::time::sleep(wait) => {
-                    wait = (wait * 2).min(self.config.last_retry);
+            // A command starts an attempt at once, so that a server that is
+            // ready again is used. A server that refused the login, for a
+            // password or because it is busy, gets only one such login in each
+            // wait. Then the commands are refused until the wait is over.
+            let is_refused = reached == Reached::Nothing
+                && matches!(
+                    error,
+                    SyncError::Imap(ImapError::Auth(_) | ImapError::Refused(_))
+                );
+            let (retry_at, can_start_early) = match planned {
+                Some(retry_at) if is_refused => (retry_at, false),
+                _ => (Instant::now() + wait, true),
+            };
+            let retry = tokio::time::sleep_until(retry_at);
+            tokio::pin!(retry);
+            loop {
+                tokio::select! {
+                    command = self.commands.recv() => match command {
+                        Some(command) if can_start_early => {
+                            self.work.commands.push_back(command);
+                            planned_retry = Some(retry_at);
+                            break;
+                        }
+                        Some(command) => {
+                            command.refuse(SyncError::NotConnected(text.clone()));
+                        }
+                        None => return,
+                    },
+                    () = &mut retry => {
+                        wait = (wait * 2).min(self.config.last_retry);
+                        break;
+                    }
                 }
             }
         }
@@ -251,10 +290,10 @@ impl AccountTask {
             .await?)
     }
 
-    /// Connect and work until that fails. `was_idle` becomes true when the
-    /// connection had nothing left to do.
-    async fn serve(&mut self, was_idle: &mut bool) -> SyncError {
-        match self.serve_inner(was_idle).await {
+    /// Connect and work until that fails. `reached` tells how far the
+    /// connection came.
+    async fn serve(&mut self, reached: &mut Reached) -> SyncError {
+        match self.serve_inner(reached).await {
             Err(error) => error,
             Ok(never) => match never {},
         }
@@ -262,9 +301,10 @@ impl AccountTask {
 
     async fn serve_inner(
         &mut self,
-        was_idle: &mut bool,
+        reached: &mut Reached,
     ) -> Result<std::convert::Infallible, SyncError> {
         let mut session = self.connect().await?;
+        *reached = Reached::Login;
         let session = &mut *session;
         let mut inbox = self.refresh_folders(session).await?;
         let mut next_full_pass = None;
@@ -286,7 +326,7 @@ impl AccountTask {
             if has_changes || self.work.has_folders() {
                 continue;
             }
-            *was_idle = true;
+            *reached = Reached::Idle;
             self.report(SyncStatus::Idle, None).await;
             let report = std::mem::take(&mut self.work.report);
             for reply in self.work.callers.drain(..) {
@@ -296,8 +336,12 @@ impl AccountTask {
 
             let next_full_pass = *next_full_pass
                 .get_or_insert_with(|| Instant::now() + self.config.full_pass_interval);
-            let mut command = None;
-            let outcome = {
+            // A command that came during the comparison of the inbox runs
+            // first. The inbox is compared again after it.
+            let mut command = self.commands.try_recv().ok();
+            let outcome = if command.is_some() {
+                Ok(IdleOutcome::Woken)
+            } else {
                 let timeout = next_full_pass.saturating_duration_since(Instant::now());
                 let wake = async { command = self.commands.recv().await };
                 tokio::pin!(wake);
@@ -387,7 +431,9 @@ impl AccountTask {
             return Ok(false);
         };
         while pass.step(&self.pool, &self.hub, session).await? {
-            self.run_commands(session).await?;
+            if self.run_commands(session).await? {
+                pass.select(session).await?;
+            }
         }
         let report = pass.finish(&self.pool).await?;
         self.work.report += report;
@@ -419,15 +465,19 @@ impl AccountTask {
         }
     }
 
-    async fn run_commands(&mut self, session: &mut dyn ImapSession) -> Result<(), SyncError> {
+    /// Returns whether a command started. It can have selected another
+    /// folder, also when it failed.
+    async fn run_commands(&mut self, session: &mut dyn ImapSession) -> Result<bool, SyncError> {
+        let mut has_started = false;
         loop {
             while let Ok(command) = self.commands.try_recv() {
                 self.work.commands.push_back(command);
             }
             let Some(command) = self.work.commands.pop_front() else {
-                return Ok(());
+                return Ok(has_started);
             };
             if !command.is_abandoned() {
+                has_started = true;
                 self.execute(session, command).await?;
             }
         }
@@ -485,14 +535,16 @@ impl AccountTask {
             let uids = self.select(session, &folder, &messages).await?;
             session.store_flags(&uids, add, remove).await?;
             let mut changed = Vec::new();
+            let mut tx = db::write(&self.pool).await?;
             for message in &messages {
                 let mut flags = message.flags.to_vec();
                 flags.retain(|flag| !remove.contains(flag) && !add.contains(flag));
                 flags.extend_from_slice(add);
                 let flags = MessageFlags::from(flags);
-                db::messages::set_flags(&self.pool, message.id, &flags).await?;
+                db::messages::set_flags(&mut *tx, message.id, &flags).await?;
                 changed.push(json!({"id": message.id, "flags": flags}));
             }
+            tx.commit().await?;
             self.publish_change(folder.id, json!([]), json!(changed));
         }
         Ok(())
@@ -553,6 +605,7 @@ impl AccountTask {
         // A server with labels can give a UID that is stored already.
         let uids: Vec<u32> = places.iter().map(|(_, uid)| *uid).collect();
         let taken = db::messages::with_uids(&self.pool, target, &uids).await?;
+        let taken: Vec<MessageId> = taken.iter().map(|message| message.id).collect();
         folder::remove(&self.pool, &taken).await?;
 
         let mut tx = db::write(&self.pool).await?;

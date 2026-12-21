@@ -82,8 +82,6 @@ impl Daemon {
         // The pictures of a signature are not what a person looks for.
         attachments.sort_by_key(|file| file.disposition == AttachmentDisposition::Inline);
         let new_sender = self.new_sender(&message.head).await?;
-        let links = self.links(message.head.id, message.text_body.as_deref());
-        let link_count = links.await?.len();
         let mut is_cut = false;
         if let Some(text) = &mut message.text_body {
             is_cut = text.len() > limit;
@@ -93,7 +91,6 @@ impl Daemon {
             message,
             is_cut,
             attachments,
-            link_count,
             is_new_sender: new_sender.is_some(),
             sender_warning: new_sender.and_then(|sender| sender.warning),
         })

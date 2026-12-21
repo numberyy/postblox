@@ -21,12 +21,18 @@ use crate::net::{MailServer, NetError};
 pub struct State {
     pub folders: BTreeMap<String, FakeFolder>,
     pub password: String,
-    /// What the server says to a wrong password.
+    /// What the server says to a wrong password. It is read as the live
+    /// server reads it: a busy server is not a wrong password.
     pub login_refusal: &'static str,
     /// Number of logins so far.
     pub logins: u32,
     /// Number of `FETCH` commands so far.
     pub fetches: u32,
+    /// Number of `SELECT` commands so far.
+    pub selects: u32,
+    /// Number of waits for changes so far. A wait costs a live server three
+    /// round trips: `NOOP`, `IDLE` and `DONE`.
+    pub idles: u32,
     /// A message that arrives in the same folder during the next `FETCH`.
     /// Sessions that wait do not hear of it.
     pub arrives_during_fetch: Option<Vec<u8>>,
@@ -151,6 +157,8 @@ impl FakeServer {
                 login_refusal: "[AUTHENTICATIONFAILED] wrong password",
                 logins: 0,
                 fetches: 0,
+                selects: 0,
+                idles: 0,
                 arrives_during_fetch: None,
                 undelivered: HashSet::new(),
                 refuses_changes: false,
@@ -187,7 +195,8 @@ impl ImapConnector for FakeServer {
         let mut state = self.state();
         state.logins += 1;
         if credential.secret() != state.password {
-            return Err(ImapError::Auth(state.login_refusal.into()));
+            let refusal = ImapError::Refused(state.login_refusal.into());
+            return Err(refusal.of_login());
         }
         Ok(Box::new(Session {
             server: self.clone(),
@@ -234,7 +243,8 @@ impl ImapSession for Session {
 
     async fn select(&mut self, folder: &str) -> Result<FolderState, ImapError> {
         self.selected = folder.to_string();
-        let state = self.read()?;
+        let mut state = self.read()?;
+        state.selects += 1;
         let Some(folder) = state.folders.get(folder) else {
             return Err(ImapError::Refused("no such folder".into()));
         };
@@ -270,11 +280,17 @@ impl ImapSession for Session {
         tokio::task::yield_now().await;
         let mut state = self.read()?;
         state.fetches += 1;
-        let undelivered = state.undelivered.clone();
-        let messages = &state.folder(&self.selected).messages;
-        let found = messages
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let State {
+            folders,
+            undelivered,
+            ..
+        } = &*state;
+        let folder = folders.get(&self.selected).expect("BUG: unknown folder");
+        let found = folder
+            .messages
             .iter()
-            .filter(|message| uids.contains(&message.uid) && !undelivered.contains(&message.uid))
+            .filter(|message| wanted.contains(&message.uid) && !undelivered.contains(&message.uid))
             .map(|message| FetchedMessage {
                 uid: message.uid,
                 flags: MessageFlags::from(message.flags.clone()),
@@ -344,6 +360,7 @@ impl ImapSession for Session {
     ) -> Result<IdleOutcome, ImapError> {
         // A real server reports only changes of the selected folder.
         assert_eq!(self.selected, "INBOX", "BUG: idle with another folder");
+        self.server.state().idles += 1;
         let outcome = tokio::select! {
             biased;
             _ = wake => IdleOutcome::Woken,

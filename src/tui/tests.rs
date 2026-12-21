@@ -303,24 +303,28 @@ pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64)
     }
 }
 
-/// The files and the number of links of a message.
+/// The files and the text of a message.
 #[derive(Clone, Default)]
 struct Contents {
     attachments: Vec<Attachment>,
-    link_count: usize,
+    /// Else the text is short and names the subject.
+    text: Option<String>,
+    is_cut: bool,
 }
 
 fn message_view(hit: &SearchHit, contents: Option<&Contents>) -> MessageView {
     let subject = hit.message.subject.clone().unwrap_or_default();
     let contents = contents.cloned().unwrap_or_default();
+    let text = contents
+        .text
+        .unwrap_or_else(|| format!("body {subject}\n> quoted"));
     MessageView {
         message: Message {
             head: hit.message.clone(),
-            text_body: Some(format!("body {subject}\n> quoted")),
+            text_body: Some(text),
         },
-        is_cut: false,
+        is_cut: contents.is_cut,
         attachments: contents.attachments,
-        link_count: contents.link_count,
         is_new_sender: hit.is_new_sender,
         sender_warning: hit.sender_warning.clone(),
     }
@@ -1157,6 +1161,132 @@ fn test_marked_message_has_its_mark_on_each_line() {
     assert!(!alone.screen().contains('▌'));
 }
 
+/// Numbered lines of words, each longer than one row, with `name` in front.
+fn long_text(name: &str, bytes: usize) -> String {
+    let mut text = String::new();
+    for line in 0.. {
+        if text.len() >= bytes {
+            break;
+        }
+        text += &format!("{name} line {line} {}\n", "word ".repeat(30));
+    }
+    text
+}
+
+/// One open message with this text.
+fn reading(text: &str, is_cut: bool) -> Lab {
+    let mut lab = Lab::new(&["Long"]);
+    let contents = Contents {
+        text: Some(text.into()),
+        is_cut,
+        ..Contents::default()
+    };
+    lab.contents.insert(lab.hits[0].message.id, contents);
+    lab.key(KeyCode::Enter);
+    lab
+}
+
+/// The first screen of a message with this text, in this size.
+fn first_screen(text: &str, columns: u16, rows: u16) -> String {
+    let mut lab = Lab::new(&["Long"]);
+    let contents = Contents {
+        text: Some(text.into()),
+        ..Contents::default()
+    };
+    lab.contents.insert(lab.hits[0].message.id, contents);
+    lab.app.on_key(KeyEvent::from(KeyCode::Enter));
+    for call in std::mem::take(&mut lab.app.calls) {
+        let data = lab.read(&call.op).expect("an answer");
+        lab.app.on_answer(call.then, Ok(data));
+    }
+    lab.screen_of(columns, rows)
+}
+
+#[test]
+fn test_reader_text_rows_follow_the_width_and_leave_out_the_last_spaces() {
+    let mut lab = reading("one two three  \n", false);
+    let reader = lab.app.reader.as_mut().unwrap();
+    let mut rows_of = |columns| {
+        let (text, rows) = reader.text_rows(0, columns);
+        let rows = rows.iter().map(|row| text[row.clone()].to_string());
+        rows.collect::<Vec<_>>()
+    };
+    assert_eq!(rows_of(5), ["one ", "two ", "three"]);
+    assert_eq!(rows_of(9), ["one two ", "three"]);
+    assert_eq!(rows_of(5), ["one ", "two ", "three"]);
+}
+
+#[test]
+fn test_reader_after_a_change_of_width_shows_the_rows_of_the_new_width() {
+    let text = long_text("Long", 20_000);
+    let mut lab = reading(&text, false);
+    assert_eq!(lab.screen_of(40, 24), first_screen(&text, 40, 24));
+    assert_eq!(lab.screen_of(80, 24), first_screen(&text, 80, 24));
+    assert_eq!(lab.screen_of(200, 60), first_screen(&text, 200, 60));
+}
+
+/// The open conversation of [`one_thread`], with a long text in each message.
+fn long_thread() -> Lab {
+    let mut lab = one_thread();
+    for hit in &lab.hits {
+        let name = hit.message.subject.as_deref().unwrap();
+        let contents = Contents {
+            text: Some(long_text(name, 2_000)),
+            ..Contents::default()
+        };
+        lab.contents.insert(hit.message.id, contents);
+    }
+    lab.key(KeyCode::Enter);
+    lab
+}
+
+#[test]
+fn test_reader_message_that_closes_and_opens_again_shows_the_same_rows() {
+    let mut lab = long_thread();
+    lab.sees("One line 0 word");
+    lab.key(KeyCode::Enter);
+    let closed = lab.screen();
+    assert!(!closed.contains("One line 0") && closed.contains("snippet One"));
+    lab.key(KeyCode::Enter);
+    lab.press("G");
+    let mut never_closed = long_thread();
+    never_closed.press("G");
+    assert_eq!(lab.screen(), never_closed.screen());
+    lab.press("K");
+    lab.sees("▌Two line 0 word");
+    lab.press("J");
+    lab.sees("▌One line 0 word");
+}
+
+#[test]
+fn test_reader_end_of_a_cut_text_shows_its_last_rows_and_the_note() {
+    let text = long_text("Long", 20_000);
+    let last = text.lines().last().unwrap().split(" word").next().unwrap();
+    let mut lab = reading(&text, true);
+    lab.sees("Long line 0 word");
+    lab.press("G");
+    lab.sees(last);
+    lab.sees("(The rest of this very long message is not shown.)");
+    lab.press("k");
+    lab.sees(last);
+    assert!(!lab.screen().contains("Long line 0 word"));
+}
+
+/// Wrapping 2 MB of text takes long, so the reader must not do it for each
+/// key. Run it with `cargo test --lib -- --ignored --nocapture
+/// test_reader_with_2_mb`.
+#[test]
+#[ignore = "a time to compare by hand, not a check"]
+fn test_reader_with_2_mb_of_text_prints_the_time_of_100_keys() {
+    let mut lab = reading(&long_text("Long", 2 * 1024 * 1024), false);
+    let started = Instant::now();
+    for _ in 0..100 {
+        lab.press("j");
+    }
+    eprintln!("100 keys with 2 MB of text: {:?}", started.elapsed());
+    assert!(!lab.screen().contains("Long line 0 "));
+}
+
 #[test]
 fn test_picker_stays_open_without_a_match_and_ctrl_c_closes_it() {
     let mut lab = Lab::new(&["One"]);
@@ -1225,8 +1355,8 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.sees_row("From", "other@example.com");
 }
 
-/// One open message with these files and this number of links.
-fn with_contents(names: &[&str], link_count: usize) -> Lab {
+/// One open message with these files.
+fn with_files(names: &[&str]) -> Lab {
     let mut lab = Lab::new(&["One"]);
     let message_id = lab.hits[0].message.id;
     let attachments = names.iter().map(|name| Attachment {
@@ -1242,16 +1372,11 @@ fn with_contents(names: &[&str], link_count: usize) -> Lab {
     });
     let contents = Contents {
         attachments: attachments.collect(),
-        link_count,
+        ..Contents::default()
     };
     lab.contents.insert(message_id, contents);
     lab.key(KeyCode::Enter);
     lab
-}
-
-/// One open message with these files.
-fn with_files(names: &[&str]) -> Lab {
-    with_contents(names, 0)
 }
 
 /// Answer the request for a file of a message.
@@ -1272,16 +1397,15 @@ fn reply_file(lab: &mut Lab, text: Option<&str>) {
 }
 
 #[test]
-fn test_head_of_a_message_names_its_files_and_links() {
+fn test_head_of_a_message_names_its_files_and_the_key_for_links() {
     let mut lab = with_files(&["a.txt"]);
     lab.sees_row("Files", "a.txt (5 B)  see it: o");
-    assert!(!lab.screen().contains("Links"));
+    lab.sees_row("Links", "open: l");
     let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut lab = with_contents(&names, 3);
+    let mut lab = with_files(&names);
     lab.sees("5.txt (5 B)");
     lab.sees("and 2 more  see them: o  save all: S");
-    lab.sees_row("Links", "3  open: l");
     assert!(!lab.screen().contains("6.txt"));
 }
 
@@ -1373,7 +1497,7 @@ fn link(text: &str, url: &str, named_host: Option<&str>) -> Link {
 
 /// One open message whose links were asked for.
 fn with_links(links: &[Link]) -> Lab {
-    let mut lab = with_contents(&[], links.len());
+    let mut lab = with_files(&[]);
     lab.press("l");
     lab.reply(Ok(serde_json::to_value(links).unwrap()));
     lab
@@ -1403,7 +1527,13 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
     lab.sees_row("To", "help@a.example");
     let mut lab = with_files(&[]);
     lab.press("l");
+    let id = lab.hits[0].message.id;
+    let asked = lab.calls.last().map(|call| &call.op);
+    assert!(matches!(asked, Some(Op::MessageLinks { id: asked }) if *asked == id));
+    assert!(!lab.screen().contains("This message has no links"));
+    lab.reply(Ok(json!([])));
     lab.sees("This message has no links");
+    assert!(lab.app.overlay.is_none());
     assert!(lab.calls.is_empty());
 }
 
@@ -1617,4 +1747,39 @@ async fn test_open_message_that_can_not_be_saved_is_not_dropped_in_silence() {
     }
     let result = program.save_open_message().await;
     assert!(matches!(result, Err(super::TuiError::Unsaved)));
+}
+
+#[tokio::test]
+async fn test_take_ready_takes_waiting_events_and_answers_for_one_drawing() {
+    let mut app = App::new(ThemeName::Dark, Instant::now());
+    let (sender, mut events) = tokio::sync::mpsc::channel(300);
+    let mut answers = tokio::task::JoinSet::new();
+    assert_eq!(
+        super::take_ready(&mut app, Some(&mut events), &mut answers),
+        0
+    );
+    for _ in 0..300 {
+        let event = Event {
+            topic: Topic::MailNew,
+            data: Value::Null,
+        };
+        sender.try_send(event).unwrap();
+    }
+    for _ in 0..10 {
+        answers.spawn(async { (super::app::Then::Nothing, Ok(Value::Null)) });
+    }
+    // The answers are done when this task runs again.
+    tokio::task::yield_now().await;
+    let mut passes = Vec::new();
+    loop {
+        match super::take_ready(&mut app, Some(&mut events), &mut answers) {
+            0 => break,
+            taken => passes.push(taken),
+        }
+    }
+    eprintln!("310 waiting events and answers, taken in these passes: {passes:?}");
+    assert_eq!(passes, [super::MAX_READY, 310 - super::MAX_READY]);
+    assert!(app.mail.is_stale);
+    assert!(answers.is_empty() && events.is_empty());
+    assert_eq!(super::take_ready(&mut app, None, &mut answers), 0);
 }

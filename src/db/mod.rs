@@ -31,6 +31,13 @@ pub enum DbError {
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
+/// The bytes of the database file that SQLite maps into memory: 256 MiB.
+const MMAP_SIZE: i64 = 256 * 1024 * 1024;
+
+/// Most ids that one query binds, far below the limit of SQLite for
+/// variables.
+pub(crate) const MAX_IDS_PER_QUERY: usize = 500;
+
 /// Open the database at `path`, creating it if missing, and run pending
 /// migrations. Enables WAL + foreign keys.
 ///
@@ -47,7 +54,11 @@ pub async fn connect(path: &Path) -> Result<SqlitePool, DbError> {
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(5));
+        .busy_timeout(std::time::Duration::from_secs(5))
+        // A search reads more pages than the page cache holds. Mapped pages
+        // come from the cache of the system without a copy, for all
+        // connections.
+        .pragma("mmap_size", MMAP_SIZE.to_string());
 
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
@@ -110,6 +121,58 @@ pub(crate) async fn test_pool() -> SqlitePool {
     pool
 }
 
+/// Counts the commands that this thread sends to the threads of SQLite
+/// connections while it lives: statements, `BEGIN`, `COMMIT` and the checks
+/// of the pool. Each one is a round trip. Only for tests on a runtime with
+/// one thread, where every task of the test runs on this thread.
+#[cfg(test)]
+pub(crate) struct Statements {
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    _span: tracing::span::EnteredSpan,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+#[cfg(test)]
+impl Statements {
+    pub(crate) fn count() -> Self {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let count = std::sync::Arc::default();
+        let layer = StatementLayer {
+            count: std::sync::Arc::clone(&count),
+            thread: std::thread::current().id(),
+        };
+        let subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        Self {
+            count,
+            _span: tracing::info_span!("statements").entered(),
+            _subscriber: subscriber,
+        }
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+struct StatementLayer {
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: std::thread::ThreadId,
+}
+
+#[cfg(test)]
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementLayer {
+    fn on_enter(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+        // The thread of a connection enters the span of the caller for each
+        // command. Nothing else enters it on another thread.
+        if std::thread::current().id() != self.thread {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// An account for tests that need a row to refer to.
 #[cfg(test)]
 pub(crate) async fn test_account(pool: &SqlitePool) -> crate::models::AccountId {
@@ -159,6 +222,17 @@ mod tests {
         };
         let many = futures::future::join_all((0..8).map(|_| change())).await;
         assert!(many.iter().all(Result::is_ok), "{many:?}");
+    }
+
+    #[tokio::test]
+    async fn test_connect_new_file_maps_256_mib() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect(&directory.path().join("x.db")).await.unwrap();
+        let size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(size, MMAP_SIZE);
     }
 
     #[tokio::test]
@@ -303,6 +377,27 @@ mod tests {
         let integrity =
             "INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)";
         sqlx::query(integrity).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_statements_count_each_round_trip_of_this_thread() {
+        let pool = test_pool().await;
+        let statements = Statements::count();
+        let mut tx = write(&pool).await.unwrap();
+        let begun = statements.get();
+        for _ in 0..3 {
+            sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+        }
+        assert_eq!(statements.get() - begun, 3);
+        tx.commit().await.unwrap();
+        assert_eq!(statements.get() - begun, 4);
+
+        let before = statements.get();
+        let task = tokio::spawn(async move {
+            sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        });
+        task.await.unwrap();
+        assert!(statements.get() > before, "a task of the test counts too");
     }
 
     #[tokio::test]

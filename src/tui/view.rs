@@ -1,5 +1,7 @@
 //! Draws the state on the screen.
 
+use std::ops::Range;
+
 use chrono::{DateTime, Datelike, Local, Utc};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -354,65 +356,131 @@ fn draw_reader(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) 
     let columns = (body.width as usize).saturating_sub(2).min(READING_COLUMNS);
     let height = body.height as usize;
     app.height = height;
-    let lines = reader_lines(&reader.messages, &reader.is_open, columns, theme);
-    let starts: Vec<usize> = (0..reader.messages.len())
-        .map(|message| lines.partition_point(|(_, owner)| *owner < message))
-        .collect();
-    let last_scroll = lines.len().saturating_sub(height);
+    let today = Local::now();
+    let mut messages = Vec::with_capacity(reader.messages.len());
+    for index in 0..reader.messages.len() {
+        let is_open = reader.is_open[index];
+        let mut rows = message_rows(&reader.messages[index], is_open, columns, &today, theme);
+        if is_open {
+            rows.text = reader.text_rows(index, columns).1.len();
+        }
+        messages.push(rows);
+    }
+    let mut starts = Vec::with_capacity(messages.len());
+    let mut total = 0;
+    for rows in &messages {
+        starts.push(total);
+        total += rows.len();
+    }
+    let last_scroll = total.saturating_sub(height);
     if std::mem::take(&mut reader.must_show_focus) {
         reader.scroll = starts[reader.focus];
     }
     reader.scroll = reader.scroll.min(last_scroll);
     let visible = reader.scroll..reader.scroll + height;
     // A reply answers the focused message, so that one must be visible.
-    let end_of = |index: usize| starts.get(index + 1).copied().unwrap_or(lines.len());
+    let end_of = |index: usize| starts.get(index + 1).copied().unwrap_or(total);
     if end_of(reader.focus) <= visible.start || starts[reader.focus] >= visible.end {
         let first = starts.iter().rposition(|start| *start <= visible.start);
         reader.focus = first.unwrap_or(0);
     }
-    let is_marked = |owner| owner == reader.focus && reader.messages.len() > 1;
-    let shown = lines.into_iter().skip(visible.start).take(height);
-    let shown: Vec<Line<'_>> = shown
-        .map(|(mut line, owner)| {
-            let mark = if is_marked(owner) { "▌" } else { " " };
+    let mut shown = Vec::with_capacity(height);
+    for (index, rows) in messages.into_iter().enumerate() {
+        let start = starts[index];
+        if start + rows.len() <= visible.start || start >= visible.end {
+            continue;
+        }
+        let wanted = visible.start.saturating_sub(start)..(visible.end - start).min(rows.len());
+        let is_marked = index == reader.focus && reader.messages.len() > 1;
+        let mark = if is_marked { "▌" } else { " " };
+        let (text, text_rows) = match reader.is_open[index] {
+            true => reader.text_rows(index, columns),
+            false => ("", &[][..]),
+        };
+        for mut line in rows.lines(wanted, text, text_rows, theme) {
             line.spans.insert(0, Span::styled(mark, theme.active_pane));
-            line
-        })
-        .collect();
+            shown.push(line);
+        }
+    }
     frame.render_widget(Paragraph::new(shown), body);
 }
 
-/// The lines of a conversation, each with the index of its message.
-fn reader_lines(
-    messages: &[MessageView],
-    is_open: &[bool],
+/// The rows of one message in the reader. Only the visible rows of its text
+/// become lines, because a text can have 2 MB.
+struct MessageRows {
+    /// The sender, then the recipients and files or the start of the text.
+    head: Vec<Line<'static>>,
+    /// The number of rows of the text.
+    text: usize,
+    tail: Vec<Line<'static>>,
+}
+
+impl MessageRows {
+    fn len(&self) -> usize {
+        self.head.len() + self.text + self.tail.len()
+    }
+
+    /// The lines of the rows in `wanted`, which count from the first row of
+    /// the message. `text_rows` are the rows of `text`.
+    fn lines(
+        &self,
+        wanted: Range<usize>,
+        text: &str,
+        text_rows: &[Range<usize>],
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let tail_start = self.head.len() + self.text;
+        let line = |row: usize| match row.checked_sub(self.head.len()) {
+            None => self.head[row].clone(),
+            Some(_) if row >= tail_start => self.tail[row - tail_start].clone(),
+            Some(row) => {
+                let row = &text[text_rows[row].clone()];
+                let style = match row.starts_with('>') {
+                    true => theme.muted,
+                    false => theme.text,
+                };
+                Line::styled(row.replace('\t', " "), style)
+            }
+        };
+        wanted.map(line).collect()
+    }
+}
+
+/// The rows of a message, with only the number of the rows of its text.
+fn message_rows(
+    view: &MessageView,
+    is_open: bool,
     columns: usize,
+    today: &DateTime<Local>,
     theme: &Theme,
-) -> Vec<(Line<'static>, usize)> {
-    let today = Local::now();
-    let mut lines = Vec::new();
-    for (index, (view, is_open)) in messages.iter().zip(is_open).enumerate() {
-        let head = &view.message.head;
-        let date = long_date(head.internal_date, &today);
-        let star = if has_flag(head, FLAGGED) { "★ " } else { "" };
-        let left = columns.saturating_sub(width(&date) + width(star) + 1);
-        let sender = sender(head.from_name.as_deref(), &head.from_addr, left);
-        let mut of_message = vec![Line::from(vec![
+) -> MessageRows {
+    let head = &view.message.head;
+    let date = long_date(head.internal_date, today);
+    let star = if has_flag(head, FLAGGED) { "★ " } else { "" };
+    let left = columns.saturating_sub(width(&date) + width(star) + 1);
+    let sender = sender(head.from_name.as_deref(), &head.from_addr, left);
+    let mut rows = MessageRows {
+        head: vec![Line::from(vec![
             Span::styled(fit(&sender, left), theme.heading()),
             Span::styled(format!(" {star}"), theme.flagged),
             Span::styled(date, theme.muted),
-        ])];
-        if *is_open {
-            of_message.extend(message_lines(view, columns, theme));
-        } else {
-            let snippet = head.snippet.as_deref().unwrap_or_default();
-            let text = format!("  {}", cut(snippet, columns.saturating_sub(2)));
-            of_message.push(Line::styled(text, theme.muted));
+        ])],
+        text: 0,
+        tail: Vec::new(),
+    };
+    if is_open {
+        rows.head.extend(head_lines(view, columns, theme));
+        if view.is_cut {
+            let note = "(The rest of this very long message is not shown.)";
+            rows.tail.push(Line::styled(note, theme.muted));
         }
-        of_message.push(Line::raw(""));
-        lines.extend(of_message.into_iter().map(|line| (line, index)));
+    } else {
+        let snippet = head.snippet.as_deref().unwrap_or_default();
+        let text = format!("  {}", cut(snippet, columns.saturating_sub(2)));
+        rows.head.push(Line::styled(text, theme.muted));
     }
-    lines
+    rows.tail.push(Line::raw(""));
+    rows
 }
 
 /// Name and address. Senders choose their name, so a long one is cut and the
@@ -424,7 +492,9 @@ fn sender(name: Option<&str>, address: &str, columns: usize) -> String {
     }
 }
 
-fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// The lines between the sender and the text: recipients, files, links and
+/// warnings.
+fn head_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<'static>> {
     let head = &view.message.head;
     let mut lines = Vec::new();
     let mut add = |label: &str, text: &str| {
@@ -467,10 +537,7 @@ fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<
         };
         add("", &format!("{more}see them: o  save all: S"));
     }
-    match view.link_count {
-        0 => {}
-        number => add("Links", &format!("{number}  open: l")),
-    }
+    add("Links", "open: l");
     if view.is_new_sender {
         add(
             "",
@@ -483,20 +550,6 @@ fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<
         lines.extend(rows.map(|row| Line::styled(text[row].to_string(), theme.error)));
     }
     lines.push(Line::raw(""));
-    let text = view.message.text_body.as_deref().unwrap_or_default();
-    let text = text.trim_end();
-    for row in wrap(text, columns) {
-        let row = &text[row];
-        let style = match row.starts_with('>') {
-            true => theme.muted,
-            false => theme.text,
-        };
-        lines.push(Line::styled(row.replace('\t', " "), style));
-    }
-    if view.is_cut {
-        let note = "(The rest of this very long message is not shown.)";
-        lines.push(Line::styled(note, theme.muted));
-    }
     lines
 }
 

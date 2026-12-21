@@ -41,10 +41,44 @@ impl ImapError {
             Self::Refused(_) | Self::Unsupported(_) | Self::InvalidRequest(_)
         )
     }
+
+    /// What an error of a login means. A `NO` is a wrong password, unless
+    /// the server says that it is only busy (RFC 5530).
+    pub(super) fn of_login(self) -> Self {
+        match self {
+            Self::Refused(message) => {
+                let upper = message.to_ascii_uppercase();
+                let is_busy = ["UNAVAILABLE", "INUSE", "LIMIT", "TOO MANY"]
+                    .iter()
+                    .any(|word| upper.contains(word));
+                if is_busy {
+                    Self::Refused(message)
+                } else {
+                    Self::Auth(message)
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 impl From<std::io::Error> for ImapError {
     fn from(error: std::io::Error) -> Self {
         Self::Net(NetError::Io(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_of_login_busy_server_is_not_a_wrong_password() {
+        let busy = ImapError::Refused("[UNAVAILABLE] try later".into()).of_login();
+        assert!(matches!(busy, ImapError::Refused(_)));
+        let wrong = ImapError::Refused("[AUTHENTICATIONFAILED] no".into()).of_login();
+        assert!(matches!(wrong, ImapError::Auth(_)));
+        let lost = ImapError::Protocol("bye".into()).of_login();
+        assert!(matches!(lost, ImapError::Protocol(_)));
     }
 }
