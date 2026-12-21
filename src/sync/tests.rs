@@ -57,6 +57,15 @@ fn mail_with_file(id: &str) -> String {
 
 impl Lab {
     async fn new() -> Self {
+        Self::with_config(SyncConfig {
+            full_pass_interval: Duration::from_secs(3600),
+            first_retry: Duration::from_millis(10),
+            last_retry: Duration::from_millis(40),
+        })
+        .await
+    }
+
+    async fn with_config(config: SyncConfig) -> Self {
         let files = tempfile::tempdir().unwrap();
         let pool = db::connect(&files.path().join("postblox.db"))
             .await
@@ -64,11 +73,6 @@ impl Lab {
         let account = db::test_account(&pool).await;
         let hub = Hub::new();
         let server = FakeServer::new();
-        let config = SyncConfig {
-            full_pass_interval: Duration::from_secs(3600),
-            first_retry: Duration::from_millis(10),
-            last_retry: Duration::from_millis(40),
-        };
         let password = Arc::new(Password::default());
         let sync = SyncManager::new(
             pool.clone(),
@@ -579,6 +583,56 @@ async fn test_login_that_is_refused_for_another_reason_is_tried_again() {
     until(|| async { lab.server.state().logins > 2 }).await;
     lab.server.state().password = "pass".into();
     until(|| async { lab.status().await == (SyncStatus::Idle, None) }).await;
+}
+
+/// Waits of one hour, so that no attempt comes from the clock in a test.
+fn slow_retry() -> SyncConfig {
+    SyncConfig {
+        full_pass_interval: Duration::from_secs(3600),
+        first_retry: Duration::from_secs(3600),
+        last_retry: Duration::from_secs(3600),
+    }
+}
+
+#[tokio::test]
+async fn test_commands_after_a_refused_login_are_refused_until_the_next_attempt() {
+    for refusal in ["the bridge starts", "[UNAVAILABLE] try later"] {
+        let lab = Lab::with_config(slow_retry()).await;
+        lab.server.state().password = "other".into();
+        lab.server.state().login_refusal = refusal;
+        lab.sync.start(lab.account).await;
+        until(|| async { lab.status().await.0 == SyncStatus::Error }).await;
+
+        for _ in 0..10 {
+            let refused = lab.request(|reply| Command::Sync { reply }).await;
+            let Err(SyncError::NotConnected(text)) = refused else {
+                panic!("{refusal}: {refused:?}");
+            };
+            assert!(text.contains(refusal), "{text}");
+        }
+        assert_eq!(lab.server.state().logins, 1, "{refusal}");
+    }
+}
+
+#[tokio::test]
+async fn test_command_after_a_lost_connection_connects_at_once() {
+    let lab = Lab::with_config(slow_retry()).await;
+    lab.server.state().deliver("INBOX", mail("1@x", "", "hi"));
+    lab.start().await;
+    let ids = vec![lab.message("INBOX", 1).await.head.id];
+    lab.server.change(|s| s.drops_connection = true);
+    until(|| async { lab.status().await.0 == SyncStatus::Error }).await;
+
+    lab.request(|reply| Command::SetFlags {
+        ids,
+        add: vec!["\\Seen".into()],
+        remove: vec![],
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(lab.server.state().message("INBOX", 1).flags, ["\\Seen"]);
+    assert_eq!(lab.server.state().logins, 2);
 }
 
 #[tokio::test]

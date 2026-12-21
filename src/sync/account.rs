@@ -124,6 +124,17 @@ impl Default for SyncConfig {
     }
 }
 
+/// How far a connection came before it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// No login, because the server refused it or was not reached.
+    Nothing,
+    /// The server accepted the login.
+    Login,
+    /// The connection had nothing left to do.
+    Idle,
+}
+
 /// Supplies the credential for each new connection, so that a token can be
 /// renewed and a changed password is used.
 #[async_trait::async_trait]
@@ -200,12 +211,12 @@ impl AccountTask {
         loop {
             self.report(SyncStatus::Syncing, None).await;
             let started = Instant::now();
-            let mut was_idle = false;
-            let error = guard(self.serve(&mut was_idle))
+            let mut reached = Reached::Nothing;
+            let error = guard(self.serve(&mut reached))
                 .await
                 .unwrap_or_else(Into::into);
             tracing::warn!(account = %self.account, %error, "sync stopped");
-            if was_idle && self.work.is_waited_for() {
+            if reached == Reached::Idle && self.work.is_waited_for() {
                 // The first command after a sleep of the computer finds a dead
                 // connection. It did not run yet, so it gets a new one.
                 continue;
@@ -227,13 +238,31 @@ impl AccountTask {
                 // Servers lock an account after many wrong passwords.
                 wait = self.config.last_retry;
             }
-            tokio::select! {
-                command = self.commands.recv() => match command {
-                    Some(command) => self.work.commands.push_back(command),
-                    None => return,
-                },
-                _ = tokio::time::sleep(wait) => {
-                    wait = (wait * 2).min(self.config.last_retry);
+            // A server that refused the login, for a password or because it
+            // is busy, does not get another one before the wait is over.
+            let is_refused = reached == Reached::Nothing
+                && matches!(
+                    error,
+                    SyncError::Imap(ImapError::Auth(_) | ImapError::Refused(_))
+                );
+            let retry = tokio::time::sleep(wait);
+            tokio::pin!(retry);
+            loop {
+                tokio::select! {
+                    command = self.commands.recv() => match command {
+                        Some(command) if is_refused => {
+                            command.refuse(SyncError::NotConnected(text.clone()));
+                        }
+                        Some(command) => {
+                            self.work.commands.push_back(command);
+                            break;
+                        }
+                        None => return,
+                    },
+                    () = &mut retry => {
+                        wait = (wait * 2).min(self.config.last_retry);
+                        break;
+                    }
                 }
             }
         }
@@ -251,10 +280,10 @@ impl AccountTask {
             .await?)
     }
 
-    /// Connect and work until that fails. `was_idle` becomes true when the
-    /// connection had nothing left to do.
-    async fn serve(&mut self, was_idle: &mut bool) -> SyncError {
-        match self.serve_inner(was_idle).await {
+    /// Connect and work until that fails. `reached` tells how far the
+    /// connection came.
+    async fn serve(&mut self, reached: &mut Reached) -> SyncError {
+        match self.serve_inner(reached).await {
             Err(error) => error,
             Ok(never) => match never {},
         }
@@ -262,9 +291,10 @@ impl AccountTask {
 
     async fn serve_inner(
         &mut self,
-        was_idle: &mut bool,
+        reached: &mut Reached,
     ) -> Result<std::convert::Infallible, SyncError> {
         let mut session = self.connect().await?;
+        *reached = Reached::Login;
         let session = &mut *session;
         let mut inbox = self.refresh_folders(session).await?;
         let mut next_full_pass = None;
@@ -286,7 +316,7 @@ impl AccountTask {
             if has_changes || self.work.has_folders() {
                 continue;
             }
-            *was_idle = true;
+            *reached = Reached::Idle;
             self.report(SyncStatus::Idle, None).await;
             let report = std::mem::take(&mut self.work.report);
             for reply in self.work.callers.drain(..) {

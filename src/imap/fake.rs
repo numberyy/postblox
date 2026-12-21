@@ -21,7 +21,8 @@ use crate::net::{MailServer, NetError};
 pub struct State {
     pub folders: BTreeMap<String, FakeFolder>,
     pub password: String,
-    /// What the server says to a wrong password.
+    /// What the server says to a wrong password. It is read as the live
+    /// server reads it: a busy server is not a wrong password.
     pub login_refusal: &'static str,
     /// Number of logins so far.
     pub logins: u32,
@@ -194,7 +195,8 @@ impl ImapConnector for FakeServer {
         let mut state = self.state();
         state.logins += 1;
         if credential.secret() != state.password {
-            return Err(ImapError::Auth(state.login_refusal.into()));
+            let refusal = ImapError::Refused(state.login_refusal.into());
+            return Err(refusal.of_login());
         }
         Ok(Box::new(Session {
             server: self.clone(),

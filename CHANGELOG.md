@@ -95,6 +95,10 @@ release.
 
 ### Fixed
 
+- After the server refused a login, each change that you or an agent asked for
+  logged in again at once, and servers lock an account after many failed
+  logins. Now such a change gets the reason of the refusal at once, and the
+  next login waits for the time of the retry.
 - The first key after the editor of the mail program did nothing until one more
   key came.
 - Reading mail into postblox marked it as read on the server.
