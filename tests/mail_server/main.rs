@@ -1,22 +1,24 @@
 //! The real program against a real IMAP server and a small SMTP server that
 //! speak TLS. Start it with `just test-mail-server`, which brings up Dovecot.
 
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{Child, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use postblox::auth::MailCredential;
 use postblox::db::{accounts::NewAccount, search::SearchHit};
 use postblox::imap::{FetchedMessage, ImapConnector, ImapSession, LiveConnector};
 use postblox::ipc::{Client, ClientError};
-use postblox::models::{Account, AuthKind, MessageId, TransportSecurity};
+use postblox::models::{Account, AuthKind, TransportSecurity};
 use postblox::net::MailServer;
-use postblox::ops::{Change, Credential, Op, Role};
+use postblox::ops::{Credential, Op, Role};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use smtp::AfterData;
-use support::{json_of, wait_until, Agent, Home, Terminal, SECRETS};
+use support::{json_of, wait_until, Agent, Home, Lines, Terminal, SECRETS, WAIT};
 
 mod smtp;
 #[path = "../support/mod.rs"]
@@ -185,11 +187,6 @@ impl Lab {
         }
         panic!("nothing came for {query}");
     }
-
-    async fn change(&self, change: Change) {
-        let answer: Value = self.owner.call(&Op::Change(change)).await.unwrap();
-        assert_eq!(answer["status"], "done", "{answer}");
-    }
 }
 
 fn mail(subject: &str) -> Vec<u8> {
@@ -211,13 +208,94 @@ async fn on_server(client: &mut Box<dyn ImapSession>, folder: &str) -> Vec<Fetch
     }
 }
 
-fn subjects(messages: &[FetchedMessage]) -> Vec<String> {
-    let subject = |message: &FetchedMessage| {
-        let text = String::from_utf8_lossy(&message.raw).into_owned();
-        let line = text.lines().find_map(|line| line.strip_prefix("Subject: "));
-        line.unwrap_or_default().to_string()
-    };
-    messages.iter().map(subject).collect()
+fn subject_of(message: &FetchedMessage) -> String {
+    let text = String::from_utf8_lossy(&message.raw).into_owned();
+    let line = text.lines().find_map(|line| line.strip_prefix("Subject: "));
+    line.unwrap_or_default().to_string()
+}
+
+fn find<'a>(messages: &'a [FetchedMessage], subject: &str) -> Option<&'a FetchedMessage> {
+    messages
+        .iter()
+        .find(|message| subject_of(message) == subject)
+}
+
+fn has_flag(message: &FetchedMessage, flag: &str) -> bool {
+    message.flags.as_slice().iter().any(|have| have == flag)
+}
+
+/// Wait until the messages of `folder` pass `check`, for a change that the
+/// program makes on the server.
+async fn wait_on_server(
+    client: &mut Box<dyn ImapSession>,
+    folder: &str,
+    what: &str,
+    check: impl Fn(&[FetchedMessage]) -> bool,
+) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let messages = on_server(client, folder).await;
+        if check(&messages) {
+            return;
+        }
+        let subjects: Vec<String> = messages.iter().map(subject_of).collect();
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not happen in {WAIT:?}: {folder} has {subjects:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until the message with `subject` is in `to` and no longer in `from`.
+async fn wait_moved(client: &mut Box<dyn ImapSession>, subject: &str, from: &str, to: &str) {
+    let what = format!("the move of {subject} from {from}");
+    let is_in = |messages: &[FetchedMessage]| find(messages, subject).is_some();
+    wait_on_server(client, to, &what, is_in).await;
+    wait_on_server(client, from, &what, |messages| !is_in(messages)).await;
+}
+
+/// Search in the mail program, from any page. Wait for its first screen
+/// before: until then, the terminal reads ctrl-u as "delete the line".
+fn search(terminal: &mut Terminal, query: &str) {
+    // ctrl-u: the prompt starts with the search that is shown.
+    terminal.press(&format!("/\x15{query}\r"));
+}
+
+/// `postblox watch`, after it said that it waits for new mail.
+struct Watch {
+    child: Child,
+    output: Lines,
+}
+
+impl Watch {
+    fn start(home: &Home) -> Self {
+        let mut child = home
+            .command(&["watch"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut errors = Lines::new(child.stderr.take().unwrap());
+        assert_eq!(errors.next_line(), "postblox: waiting for new mail");
+        Self {
+            output: Lines::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    /// The next message that it printed.
+    fn next(&mut self) -> Value {
+        json_of(self.output.next_line().as_bytes())
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Both fail only when it has ended.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[tokio::test]
@@ -252,79 +330,6 @@ async fn test_account_is_stored_only_when_both_servers_accept_it() {
     let accounts: Vec<Account> = lab.owner.call(&Op::AccountList {}).await.unwrap();
     assert!(accounts.is_empty());
     lab.add(good, "pass").await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "needs Dovecot: just test-mail-server"]
-async fn test_mail_stays_the_same_on_the_server_and_in_postblox() {
-    let servers = Servers::from_environment();
-    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
-    let user = "sync@example.com";
-    let mut other = servers.other_client(user).await;
-    for subject in ["first", "second"] {
-        other.append("INBOX", &mail(subject)).await.unwrap();
-    }
-    let uids = [1, 2];
-    let seen = ["\\Seen".to_string()];
-    other.select("INBOX").await.unwrap();
-    other.store_flags(&uids, &[], &seen).await.unwrap();
-
-    let lab = Lab::new(user, "").await;
-    let new = lab.account(&servers.imap, &smtp.address);
-    lab.add(new, "pass").await.unwrap();
-    let first = lab.wait_for("subject:first").await.message;
-    let second = lab.wait_for("subject:second").await.message;
-    for message in on_server(&mut other, "INBOX").await {
-        let is_read = message.flags.as_slice().iter().any(|flag| flag == "\\Seen");
-        assert!(!is_read, "reading mail into postblox marked it as read");
-    }
-
-    other.append("INBOX", &mail("pushed")).await.unwrap();
-    let pushed = lab.wait_for("subject:pushed").await.message;
-
-    lab.change(Change::Mark {
-        ids: vec![first.id],
-        read: Some(true),
-        starred: Some(true),
-    })
-    .await;
-    let flags = on_server(&mut other, "INBOX").await.swap_remove(0).flags;
-    for flag in ["\\Seen", "\\Flagged"] {
-        assert!(
-            flags.as_slice().iter().any(|have| have == flag),
-            "{flags:?}"
-        );
-    }
-
-    let ids: Vec<MessageId> = vec![second.id, pushed.id];
-    lab.change(Change::Archive { ids: ids.clone() }).await;
-    assert_eq!(subjects(&on_server(&mut other, "INBOX").await), ["first"]);
-    let archive = subjects(&on_server(&mut other, "Archive").await);
-    assert_eq!(archive, ["second", "pushed"]);
-    let folder = "inbox".to_string();
-    lab.change(Change::Move { ids, folder }).await;
-    assert!(on_server(&mut other, "Archive").await.is_empty());
-
-    lab.change(Change::Trash {
-        ids: vec![first.id],
-    })
-    .await;
-    lab.change(Change::Purge {
-        ids: vec![first.id],
-    })
-    .await;
-    assert!(on_server(&mut other, "Trash").await.is_empty());
-
-    other.select("INBOX").await.unwrap();
-    let uids = other.uids().await.unwrap();
-    other.expunge(&uids).await.unwrap();
-    for _ in 0..200 {
-        if lab.find("in:inbox").await.is_empty() {
-            return other.logout().await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("mail that another program deleted is still in postblox");
 }
 
 #[tokio::test]
@@ -483,7 +488,7 @@ async fn test_agent_reads_and_searches_real_mail_and_leaves_it_unread() {
     }
 
     for message in on_server(&mut other, "INBOX").await {
-        let is_read = message.flags.as_slice().iter().any(|flag| flag == "\\Seen");
+        let is_read = has_flag(&message, "\\Seen");
         assert!(!is_read, "an agent marked mail as read by reading it");
     }
     other.logout().await;
@@ -721,6 +726,13 @@ async fn test_send_that_a_crash_interrupted_goes_out_again_only_from_the_person(
     let process = std::fs::read_to_string(&lock).unwrap();
     let process = Pid::from_raw(process.parse().unwrap()).unwrap();
     kill_process(process, Signal::KILL).unwrap();
+    // The kill takes a moment, and a command before its end reaches the dying
+    // daemon.
+    wait_until("the end of the daemon", || {
+        UnixStream::connect(lab.home.socket())
+            .is_err()
+            .then_some(())
+    });
     // The server answers the connection of the dead daemon, which is gone.
     smtp.release();
 
@@ -778,4 +790,341 @@ async fn test_send_that_a_crash_interrupted_goes_out_again_only_from_the_person(
     assert_eq!(sent.subject.as_deref(), Some("crash"));
     smtp.release();
     terminal.sees("Sent");
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_changes_from_keys_and_from_agents_reach_the_server() {
+    let servers = Servers::from_environment();
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "changes@example.com";
+    let mut other = servers.other_client(user).await;
+    for subject in ["one", "two", "three", "four", "five"] {
+        other.append("INBOX", &mail(subject)).await.unwrap();
+    }
+    // Another program appends mail as read.
+    other.select("INBOX").await.unwrap();
+    let seen = ["\\Seen".to_string()];
+    other
+        .store_flags(&[1, 2, 3, 4, 5], &[], &seen)
+        .await
+        .unwrap();
+    let lab = Lab::new(user, "").await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 5).then_some(())
+    });
+    let id_of = |subject: &str| {
+        let found = lab.agent(&["search", &format!("subject:{subject}")]);
+        rows(&found)[0]["id"].as_str().unwrap().to_string()
+    };
+
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Body of one");
+    search(&mut terminal, "subject:one");
+    terminal.sees("[INBOX] one");
+    terminal.press("s");
+    terminal.sees("Star added");
+    terminal.press("u");
+    terminal.sees("Marked as read");
+    wait_on_server(&mut other, "INBOX", "star and read", |messages| {
+        find(messages, "one")
+            .is_some_and(|one| has_flag(one, "\\Flagged") && has_flag(one, "\\Seen"))
+    })
+    .await;
+    terminal.press("e");
+    // The change is done when the program offers to undo it.
+    terminal.sees("Archived: 1 message. Undo: z");
+    wait_moved(&mut other, "one", "INBOX", "Archive").await;
+    terminal.press("z");
+    // The list loads again, with the message in its old folder.
+    terminal.sees_all(&["Undone", "[INBOX] one"]);
+    wait_moved(&mut other, "one", "Archive", "INBOX").await;
+    terminal.press("m");
+    terminal.sees("Move to");
+    terminal.press("archive\r");
+    terminal.sees("Moved to Archive: 1 message");
+    wait_moved(&mut other, "one", "INBOX", "Archive").await;
+
+    search(&mut terminal, "subject:two");
+    terminal.sees("[INBOX] two");
+    terminal.press("d");
+    terminal.sees("Moved to the trash: 1 message");
+    wait_moved(&mut other, "two", "INBOX", "Trash").await;
+    terminal.press("gtrash\r");
+    terminal.sees("Body of two");
+    terminal.press("d");
+    terminal.sees("Delete 1 message for good?");
+    terminal.press("y");
+    terminal.sees("Deleted: 1 message");
+    wait_on_server(&mut other, "Trash", "purge", |messages| {
+        find(messages, "two").is_none()
+    })
+    .await;
+    search(&mut terminal, "subject:three");
+    terminal.sees("[INBOX] three");
+    terminal.press("!");
+    terminal.sees("Moved to spam: 1 message");
+    wait_moved(&mut other, "three", "INBOX", "Junk").await;
+
+    terminal.press("grules\r");
+    terminal.sees("There are no rules.");
+    terminal.press("a");
+    terminal.sees("New rule for agents");
+    terminal.press("allow change\r");
+    terminal.sees("New rule: allow change");
+    let four = id_of("four");
+    let archived = lab.agent(&["archive", &four, &id_of("five")]);
+    assert_eq!(archived, json!({"status": "done", "changed": 2}));
+    for subject in ["four", "five"] {
+        wait_moved(&mut other, subject, "INBOX", "Archive").await;
+    }
+    let asked = lab.agent(&["trash", &four]);
+    assert_eq!(asked["status"], "pending_approval", "{asked}");
+    terminal.press("A");
+    terminal.sees("move to the trash");
+    terminal.press_until("y", "Approved");
+    wait_moved(&mut other, "four", "Archive", "Trash").await;
+
+    terminal.press("gactivity\r");
+    terminal.sees("approved by you");
+    let marked = lab.agent(&["mark", &id_of("one"), "--read", "false"]);
+    assert_eq!(marked["changed"], 1, "{marked}");
+    terminal.sees("mark as unread: one");
+    wait_on_server(&mut other, "Archive", "unread by the agent", |messages| {
+        find(messages, "one").is_some_and(|one| !has_flag(one, "\\Seen"))
+    })
+    .await;
+    other.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_new_mail_arrives_by_itself_for_the_person_and_for_agents() {
+    let servers = Servers::from_environment();
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "arrive@example.com";
+    let mut other = servers.other_client(user).await;
+    for subject in ["first", "second"] {
+        other.append("INBOX", &mail(subject)).await.unwrap();
+    }
+    let lab = Lab::new(user, "").await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 2).then_some(())
+    });
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Body of first");
+    let mut watch = Watch::start(&lab.home);
+
+    other.append("INBOX", &mail("pushed")).await.unwrap();
+    terminal.sees("pushed");
+    // Mail of the first sync came first, so it would be printed first.
+    let new = watch.next();
+    assert_eq!(new["subject"], "pushed", "{new}");
+    assert!(
+        new["text"].as_str().unwrap().contains("Body of pushed"),
+        "{new}"
+    );
+
+    let first = on_server(&mut other, "INBOX").await;
+    let first = find(&first, "first").unwrap().uid;
+    other.expunge(&[first]).await.unwrap();
+    let report = lab.agent(&["sync"]);
+    for count in ["added", "removed", "updated", "failed"] {
+        assert!(report[count].is_u64(), "{report}");
+    }
+    wait_until("the end of the deleted message", || {
+        let left = lab.agent(&["search", ""]);
+        let subjects: Vec<&Value> = rows(&left).iter().map(|row| &row["subject"]).collect();
+        (subjects == ["pushed", "second"]).then_some(())
+    });
+    other.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_rules_hide_mail_from_agents_by_person_or_subject() {
+    let servers = Servers::from_environment();
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "hide@example.com";
+    let message = |id: &str, from: &str, to: &str, subject: &str| {
+        format!(
+            "Message-ID: <{id}@example.com>\r\nFrom: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\
+             Date: Sun, 20 Dec 2026 10:00:00 +0000\r\n"
+        )
+    };
+    let walrus = message("walrus", "Ann <ann@example.com>", user, "Walrus")
+        + "Cc: card@bank.example\r\nMIME-Version: 1.0\r\n\
+           Content-Type: multipart/mixed; boundary=\"part\"\r\n\r\n\
+           --part\r\nContent-Type: text/plain\r\n\r\nThe walrus is here.\r\n\
+           --part\r\nContent-Type: text/plain; name=\"a.txt\"\r\n\
+           Content-Disposition: attachment; filename=\"a.txt\"\r\n\r\nalpha\r\n--part--\r\n";
+    let salary = message("salary", "Bob <bob@example.com>", user, "salary 1") + "\r\nMore.\r\n";
+    let lunch = message("lunch", "Carl <carl@example.com>", user, "lunch") + "\r\nAt noon?\r\n";
+    let notes = message("notes", user, "Ann <ann@example.com>", "notes") + "\r\nMy notes.\r\n";
+    let mut other = servers.other_client(user).await;
+    for mail in [&walrus, &salary, &lunch] {
+        other.append("INBOX", mail.as_bytes()).await.unwrap();
+    }
+    other.append("Sent", notes.as_bytes()).await.unwrap();
+    let lab = Lab::new(user, "").await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", "in:anywhere"])).len() == 4).then_some(())
+    });
+    let found = lab.agent(&["search", "walrus"]);
+    let id = rows(&found)[0]["id"].as_str().unwrap().to_string();
+    let read = lab.agent(&["read", &id]);
+    let file = read["items"][0]["attachments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Walrus");
+    search(&mut terminal, "walrus");
+    terminal.sees("[INBOX] Walrus");
+    terminal.press("\r");
+    // The list shows the text too, but only the open message shows the copy.
+    terminal.sees("Cc     card@bank.example");
+    terminal.press("h");
+    terminal.sees("deny read with ann@example.com");
+    terminal.press("\r");
+    terminal.sees("New rule: deny read with ann@example.com");
+    // The person writes from their own address, so the rule names the other.
+    search(&mut terminal, "in:sent");
+    terminal.sees("[Sent] notes");
+    terminal.press("\r");
+    terminal.sees("To     ann@example.com");
+    terminal.press("h");
+    terminal.sees("deny read with ann@example.com");
+    // ctrl-c closes the question without a second rule. Esc would wait for
+    // the next key.
+    terminal.press("\x03grules\r");
+    terminal.sees("deny read with ann@example.com");
+    terminal.press("a");
+    terminal.sees("New rule for agents");
+    terminal.press("deny read subject salary\r");
+    terminal.sees("New rule: deny read subject salary");
+
+    assert!(rows(&lab.agent(&["search", "walrus"])).is_empty());
+    assert!(rows(&lab.agent(&["search", "salary"])).is_empty());
+    assert_eq!(rows(&lab.agent(&["search", "lunch"])).len(), 1);
+    let reply = ["draft", "--reply-to", &id];
+    for arguments in [&["read", &id][..], &["attachment", &file], &reply] {
+        let refused = lab.home.run(arguments);
+        assert_eq!(refused.status.code(), Some(3), "{arguments:?}");
+        let error = json_of(&refused.stderr);
+        assert_eq!(error["error"]["code"], "not_found", "{error}");
+        assert!(!error.to_string().contains("rule"), "{error}");
+    }
+    let sql = lab.home.run(&["sql", "SELECT 1"]);
+    assert_eq!(sql.status.code(), Some(4));
+
+    let mut watch = Watch::start(&lab.home);
+    terminal.press("ginbox\r");
+    terminal.sees_all(&["Walrus", "salary 1", "lunch"]);
+    let again = message("again", "Ann <ann@example.com>", user, "Ann again") + "\r\nHi.\r\n";
+    other.append("INBOX", again.as_bytes()).await.unwrap();
+    // Mail of one pass can come in any order, and the hidden mail must come
+    // before the visible one.
+    lab.wait_for("subject:again").await;
+    terminal.sees("Ann again");
+    let visible = message("visible", "Dave <dave@example.com>", user, "visible") + "\r\nHi.\r\n";
+    other.append("INBOX", visible.as_bytes()).await.unwrap();
+    assert_eq!(watch.next()["subject"], "visible");
+    other.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_false_senders_and_new_senders_wait_for_the_person() {
+    let servers = Servers::from_environment();
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "screen@example.com";
+    let mut other = servers.other_client(user).await;
+    // The first sync accepts the senders of the mail that is already there.
+    other.append("INBOX", &mail("known")).await.unwrap();
+    let lab = Lab::new(user, "[agents]\nscreen_new_senders = true\n").await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 1).then_some(())
+    });
+    let mail_from = |from: &str, subject: &str, text: &str| {
+        format!(
+            "Message-ID: <{subject}@example.com>\r\nFrom: {from}\r\nTo: {user}\r\n\
+             Subject: {subject}\r\nDate: Sun, 20 Dec 2026 11:00:00 +0000\r\n\r\n{text}\r\n"
+        )
+        .into_bytes()
+    };
+    let false_sender = mail_from("Ann <ann@examp1e.com>", "two", "Pay now");
+    other.append("INBOX", &false_sender).await.unwrap();
+    let two = wait_until("the mail of the false sender", || {
+        rows(&lab.agent(&["search", "subject:two"]))
+            .first()
+            .cloned()
+    });
+    // The senders page shows the newest first.
+    let newsletter = mail_from("Shop <news@shop.example>", "Sale", "Big sale");
+    other.append("INBOX", &newsletter).await.unwrap();
+    let news = wait_until("the newsletter", || {
+        rows(&lab.agent(&["search", "from:news"])).first().cloned()
+    });
+
+    assert_eq!(two["new_sender"], true, "{two}");
+    let warning = two["sender_warning"].as_str().unwrap();
+    assert!(warning.starts_with("this sender looks like"), "{two}");
+    let read = lab.agent(&["read", two["id"].as_str().unwrap()]);
+    for answer in [&two, &read] {
+        let text = answer.to_string();
+        assert!(!text.contains("example.com, which"), "{text}");
+        assert!(!text.contains("Pay now"), "{text}");
+    }
+    let draft = lab.agent(&["draft", "--to", "ann@examp1e.com"]);
+    let warnings = draft["warnings"].to_string();
+    assert!(
+        warnings.contains("looks like somebody else whom you know"),
+        "{draft}"
+    );
+    let read_news = || lab.agent(&["read", news["id"].as_str().unwrap()]);
+    assert!(!read_news().to_string().contains("Big sale"));
+
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("[check] two");
+    search(&mut terminal, "subject:two");
+    terminal.sees("[INBOX] two");
+    terminal.press("\r");
+    terminal.sees("This can be a false sender");
+    terminal.press("gsenders\r");
+    terminal.sees_all(&[
+        "news@shop.example",
+        "ann@examp1e.com",
+        "! examp1e.com looks like",
+    ]);
+    terminal.press("y");
+    terminal.sees("Accepted: news@shop.example");
+    let text = read_news()["items"][0]["text"].clone();
+    assert_eq!(text, "Big sale\n", "{text}");
+    terminal.press("n");
+    terminal.sees("Block ann@examp1e.com?");
+    terminal.press("y");
+    terminal.sees("Blocked: ann@examp1e.com");
+    wait_on_server(&mut other, "INBOX", "block", |messages| {
+        find(messages, "two").is_none()
+    })
+    .await;
+    wait_on_server(&mut other, "Junk", "block", |messages| {
+        find(messages, "two").is_some()
+    })
+    .await;
+    other.logout().await;
 }

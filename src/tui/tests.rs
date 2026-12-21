@@ -26,8 +26,9 @@ use crate::mail::unsubscribe::Unsubscribe;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
-    AttachmentId, AuthKind, Draft, DraftId, Effect, Folder, FolderId, FolderRole, Message,
-    MessageId, MessageSummary, SendState, SenderState, SyncStatus, ThreadId, TransportSecurity,
+    AttachmentId, AuditEntry, AuthKind, Draft, DraftId, Effect, Folder, FolderId, FolderRole,
+    Message, MessageId, MessageSummary, SendState, SenderState, SyncStatus, ThreadId,
+    TransportSecurity,
 };
 use crate::ops::{AttachmentView, Change, DraftView, FolderView, MessageView, Op, Preview};
 
@@ -64,6 +65,7 @@ struct Lab {
     approvals: Vec<Approval>,
     senders: Vec<Sender>,
     drafts: Vec<DraftView>,
+    activity: Vec<AuditEntry>,
     /// Requests that were not answered.
     calls: Vec<Call>,
 }
@@ -111,6 +113,7 @@ impl Lab {
             approvals: Vec::new(),
             senders: Vec::new(),
             drafts: Vec::new(),
+            activity: Vec::new(),
             calls: Vec::new(),
         };
         lab.app.connected();
@@ -167,7 +170,8 @@ impl Lab {
             Op::ApprovalList { .. } => json(&self.approvals),
             Op::SenderList { .. } => json(&self.senders),
             Op::DraftList { .. } => json(&self.drafts),
-            Op::RuleList {} | Op::AuditList { .. } => Some(json!([])),
+            Op::RuleList {} => Some(json!([])),
+            Op::AuditList { .. } => json(&self.activity),
             Op::MessageSearch { limit, offset, .. }
             | Op::ConversationList { limit, offset, .. } => {
                 let page = self.hits.iter().skip(*offset as usize);
@@ -290,8 +294,8 @@ fn message_view(hit: &SearchHit) -> MessageView {
         is_cut: false,
         attachments: Vec::new(),
         link_count: 0,
-        is_new_sender: false,
-        sender_warning: None,
+        is_new_sender: hit.is_new_sender,
+        sender_warning: hit.sender_warning.clone(),
     }
 }
 
@@ -1366,21 +1370,21 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
 fn test_false_sender_is_marked_in_the_list_the_message_and_the_senders() {
     let mut lab = Lab::new(&["Invoice"]);
     let text = "paypa1.com looks like paypal.com, which you know";
-    lab.app.mail.rows.items[0].hits[0].sender_warning = Some(text.into());
-    lab.sees("[check] Invoice");
-    let mut lab = with_files(&[]);
-    let view = &mut lab.app.reader.as_mut().unwrap().messages[0];
-    view.is_new_sender = true;
-    view.sender_warning = Some(text.into());
-    lab.sees("! This can be a false sender: paypa1.com looks like paypal.com");
-    lab.app.senders.items = vec![Sender {
+    let hit = &mut lab.hits[0];
+    hit.message.from_addr = "service@paypa1.com".into();
+    hit.is_new_sender = true;
+    hit.sender_warning = Some(text.into());
+    lab.senders = vec![Sender {
         address: "service@paypa1.com".into(),
         subject: Some("Invoice".into()),
         state: SenderState::New,
         warning: Some(text.into()),
         since: Utc::now(),
     }];
-    lab.senders = lab.app.senders.items.clone();
+    lab.event(Topic::MailNew, Value::Null);
+    lab.sees("[check] Invoice");
+    lab.key(KeyCode::Enter);
+    lab.sees("! This can be a false sender: paypa1.com looks like paypal.com");
     lab.press("gnew");
     lab.key(KeyCode::Enter);
     lab.sees("service@paypa1.com");
@@ -1537,18 +1541,22 @@ fn test_file_is_saved_elsewhere_after_a_failure_and_its_end_is_visible() {
 
 #[test]
 fn test_open_activity_page_shows_new_changes() {
+    let entry = |what: &str| AuditEntry {
+        id: Uuid::new_v4(),
+        actor: "agent:codex".into(),
+        action: "message.change".into(),
+        target: None,
+        details: json!({"what": what}),
+        created_at: Utc::now(),
+    };
     let mut lab = Lab::new(&[]);
+    lab.activity = vec![entry("move to the archive: Plan")];
     lab.press("gactivity");
     lab.key(KeyCode::Enter);
-    lab.app.on_event(&Event {
-        topic: Topic::MailUpdated,
-        data: Value::Null,
-    });
-    lab.app.now += Duration::from_secs(1);
-    lab.app.on_tick();
-    let calls = &lab.app.calls;
-    let is_activity = |call: &Call| matches!(call.op, Op::AuditList { .. });
-    assert!(calls.iter().any(is_activity));
+    lab.sees("move to the archive: Plan");
+    lab.activity.insert(0, entry("mark as unread: Plan"));
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.sees("mark as unread: Plan");
 }
 
 #[test]
