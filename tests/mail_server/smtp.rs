@@ -27,10 +27,6 @@ pub enum AfterData {
     Take,
     /// It answers when the test calls [`SmtpServer::release`].
     Hold,
-    /// It closes the connection without an answer, so that nobody knows
-    /// whether the message went out.
-    #[expect(dead_code, reason = "for a test of a send with an unknown result")]
-    Close,
 }
 
 pub struct SmtpServer {
@@ -197,7 +193,6 @@ async fn talk(
                 match after {
                     AfterData::Take => {}
                     AfterData::Hold => held.notified().await,
-                    AfterData::Close => return Ok(()),
                 }
                 "250 taken\r\n"
             }

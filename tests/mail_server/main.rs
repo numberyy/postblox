@@ -680,16 +680,18 @@ async fn test_message_waits_before_it_leaves_and_z_stops_it() {
     lab.restart_with("[sending]\nundo_seconds = 1\n");
     assert!(smtp.messages.try_recv().is_err());
 
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("There is no mail here.");
+    terminal.press("c");
+    terminal.sees("Subject");
     let late = lab.draft(&["--to", "ann@example.com", "--subject", "late"]);
     let done = lab.home.agent(&["send", &late]);
     assert_eq!(done["status"], "done", "{done}");
     let sent = postblox::mail::parser::parse(&smtp.received().await.data).unwrap();
     assert_eq!(sent.subject.as_deref(), Some("late"));
-    // A mail program that saw the hold forgets it only at its next tick.
-    let mut terminal = Terminal::open(lab.home.command(&[]));
-    terminal.sees("There is no mail here.");
-    terminal.press("c");
-    terminal.sees("Subject");
+    terminal.sees("send to ann@example.com: late");
+    // The keys come back in place of the hold line when the hold ends.
+    terminal.sees("ctrl-x send");
     terminal.press("\x1a");
     terminal.sees("No message waits any more");
 }

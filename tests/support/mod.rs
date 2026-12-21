@@ -1,9 +1,6 @@
 //! The real program in an empty directory, as a person and an agent start it.
 //! The tests of the program and the tests with a mail server share it.
 
-// Each test target uses another part of this module.
-#![allow(dead_code)]
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -170,6 +167,7 @@ impl Home {
         })
     }
 
+    #[allow(dead_code, reason = "the tests with a mail server do not use it")]
     pub fn mode(&self, path: &str) -> u32 {
         let metadata = std::fs::metadata(self.path().join(path)).unwrap();
         metadata.permissions().mode() & 0o777
@@ -314,6 +312,7 @@ impl Agent {
     }
 
     /// Go away, and wait for the end of the server.
+    #[allow(dead_code, reason = "the tests with a mail server do not use it")]
     pub fn leave(&mut self) -> ExitStatus {
         self.input = None;
         end(&mut self.child, ANSWER).expect("the MCP server did not end")
@@ -465,18 +464,13 @@ impl Terminal {
         find(&self.seen, text).into_iter().chain(on_screen).min()
     }
 
-    /// Everything that the checks read. Check first for a text that comes
-    /// after the one that must not come.
-    pub fn transcript(&self) -> &[u8] {
-        &self.transcript
-    }
-
     pub fn press(&mut self, keys: &str) {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
 
     /// Press `keys` again until `text` comes, for a key that the program
     /// refuses for a moment, such as y for a question that is new.
+    #[allow(dead_code, reason = "the tests of the program do not use it")]
     pub fn press_until(&mut self, keys: &str, text: &str) {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
@@ -489,6 +483,7 @@ impl Terminal {
     }
 
     /// Paste a text, as a terminal does when a file is dropped on it.
+    #[allow(dead_code, reason = "the tests of the program do not use it")]
     pub fn paste(&mut self, text: &str) {
         self.press(&format!("\x1b[200~{text}\x1b[201~"));
     }
