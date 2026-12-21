@@ -99,11 +99,6 @@ impl FolderPass {
             return Ok(None);
         }
 
-        let stored: HashMap<u32, (MessageId, MessageFlags)> = db::messages::stored_uids(pool, id)
-            .await?
-            .into_iter()
-            .map(|message| (message.uid, (message.id, message.flags)))
-            .collect();
         let changed_since = server
             .highest_modseq
             .and(folder.highest_modseq)
@@ -118,16 +113,34 @@ impl FolderPass {
             .map(|message| (message.uid, message))
             .collect();
 
+        let by_uid = |rows: Vec<db::messages::StoredUid>| {
+            let rows = rows.into_iter();
+            let rows = rows.map(|message| (message.uid, (message.id, message.flags)));
+            rows.collect::<HashMap<_, _>>()
+        };
+        let is_complete = changed_since.is_none();
+        // A listing of changes names few of the stored messages.
+        let mut stored = by_uid(match is_complete {
+            true => db::messages::stored_uids(pool, id).await?,
+            false => {
+                let uids: Vec<u32> = listed.keys().copied().collect();
+                db::messages::with_uids(pool, id, &uids).await?
+            }
+        });
         let added = listed
             .keys()
             .filter(|uid| !stored.contains_key(uid))
             .count();
-        let is_complete = changed_since.is_none();
-        let gone: Vec<MessageId> = if is_complete || stored.len() + added != server.exists as usize
+        let gone: Vec<MessageId> = if is_complete
+            || db::messages::count_in_folder(pool, id).await? + added as i64
+                != i64::from(server.exists)
         {
             let present: HashSet<u32> = match is_complete {
                 true => listed.keys().copied().collect(),
-                false => session.uids().await?.into_iter().collect(),
+                false => {
+                    stored = by_uid(db::messages::stored_uids(pool, id).await?);
+                    session.uids().await?.into_iter().collect()
+                }
             };
             for uid in &present {
                 if !stored.contains_key(uid) {

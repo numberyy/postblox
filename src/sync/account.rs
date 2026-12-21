@@ -565,6 +565,7 @@ impl AccountTask {
         // A server with labels can give a UID that is stored already.
         let uids: Vec<u32> = places.iter().map(|(_, uid)| *uid).collect();
         let taken = db::messages::with_uids(&self.pool, target, &uids).await?;
+        let taken: Vec<MessageId> = taken.iter().map(|message| message.id).collect();
         folder::remove(&self.pool, &taken).await?;
 
         let mut tx = db::write(&self.pool).await?;

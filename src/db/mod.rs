@@ -34,6 +34,10 @@ pub enum DbError {
 /// The bytes of the database file that SQLite maps into memory: 256 MiB.
 const MMAP_SIZE: i64 = 256 * 1024 * 1024;
 
+/// Most ids that one query binds, far below the limit of SQLite for
+/// variables.
+pub(crate) const MAX_IDS_PER_QUERY: usize = 500;
+
 /// Open the database at `path`, creating it if missing, and run pending
 /// migrations. Enables WAL + foreign keys.
 ///

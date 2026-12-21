@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use sqlx::{QueryBuilder, Sqlite, SqliteExecutor, Transaction};
 
-use crate::db::DbError;
+use crate::db::{DbError, MAX_IDS_PER_QUERY};
 use crate::models::{AccountId, ThreadId};
 
 /// Start an empty thread.
@@ -143,8 +143,6 @@ pub async fn refresh(tx: &mut Transaction<'_, Sqlite>, ids: &[ThreadId]) -> Resu
     }
     Ok(())
 }
-
-const MAX_IDS_PER_QUERY: usize = 500;
 
 fn push_ids(query: &mut QueryBuilder<Sqlite>, ids: &[ThreadId]) {
     query.push("(");

@@ -85,6 +85,9 @@ release.
   between them, which cost three round trips.
 - To mark 500 messages as read takes about 40 % less time. The local copy changes
   in one transaction for each folder, not in one for each message.
+- A new message in a folder of 5,000 is synced in about a third of the time. When
+  the server tells what changed (`CONDSTORE`), the account reads only those
+  messages from the database, not all messages of the folder.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
