@@ -27,7 +27,7 @@ address="$("$engine" port "$container" 993/tcp | head -1)"
 export POSTBLOX_TEST_IMAP="$address" POSTBLOX_TEST_CERTS="$work"
 for _ in $(seq 100); do
     if openssl s_client -connect "$address" </dev/null >/dev/null 2>&1; then
-        cargo test --test mail_server -- --ignored "$@"
+        cargo test --test mail_server --locked -- --ignored "$@"
         exit
     fi
     sleep 0.1

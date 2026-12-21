@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 include = ["/src", "/tests", "/LICENSE-*"]
 
+# The lib has no benchmarks, and its test harness refuses the options of criterion.
+[lib]
+bench = false
+
 [dependencies]
 chrono = { workspace = true }
 idna = "1"

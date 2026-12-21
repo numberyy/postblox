@@ -105,6 +105,33 @@ criterion = { version = "0.8", default-features = false }
 rustix = { version = "1.1.6", features = ["pty", "stdio", "termios"] }
 tokio = { version = "1", features = ["test-util"] }
 
+# Backtraces keep the files and lines of postblox. For a debugger, set
+# CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The tests derive keys and encode, decode and shrink large pictures, which is
+# slow at opt-level 0. These crates are not on the longest path of a clean build.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = true

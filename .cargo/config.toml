@@ -1,0 +1,8 @@
+[env]
+# By default SQLite counts the memory of all connections under one lock, so
+# the tests, which use many connections at the same time, wait for each other
+# at each allocation. postblox does not read the count. Only builds in this
+# repository get the flag (the tests, just, the release workflow): cargo
+# install does not read this file, and a LIBSQLITE3_FLAGS that is already
+# set replaces it.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
