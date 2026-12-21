@@ -431,7 +431,7 @@ mod tests {
     /// An answer that closes the connection instead.
     const HANG_UP: &str = "";
 
-    /// Plays a server that never answers to QUIT.
+    /// Plays a server with these answers to AUTH, RCPT and the content.
     async fn serve(
         listener: TcpListener,
         auth: &'static str,
@@ -459,7 +459,7 @@ mod tests {
                     }
                     end
                 }
-                "QUIT" => continue,
+                "QUIT" => "221 bye",
                 _ => "250 ok",
             };
             if answer == HANG_UP {
@@ -604,5 +604,28 @@ mod tests {
             panic!("{result:?}");
         };
         assert!(text.contains("502 not here"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_check_server_that_does_not_answer_quit_ends_after_a_while() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let answers = b"220 test\r\n250-test\r\n250 AUTH PLAIN\r\n235 ok\r\n";
+            stream.write_all(answers).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let target = MailServer {
+            host: "127.0.0.1".into(),
+            port,
+            security: TransportSecurity::Plain,
+            tls_fingerprint: None,
+        };
+        let password = MailCredential::Password("secret".to_string().into());
+        let check = LiveSubmitter.check(&target, "me", &password);
+        let result = tokio::time::timeout(Duration::from_secs(10), check).await;
+        server.abort();
+        assert_eq!(result, Ok(Ok(())));
     }
 }
