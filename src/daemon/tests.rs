@@ -18,7 +18,7 @@ use crate::ipc::{hub::HubEvent, Dispatcher, ErrorCode, Hub, RpcError, Session, T
 use crate::mail::{links::Link, parser::parse, unsubscribe::Unsubscribe, ReplyKind};
 use crate::models::{
     Account, Action, Approval, ApprovalState, DraftId, Effect, MessageFlags, MessageId, SendState,
-    SenderState, SyncStatus, TransportSecurity,
+    SenderState,
 };
 use crate::net::MailServer;
 use crate::oauth::google::{GoogleOAuth, GoogleOAuthConfig, GoogleOAuthError, GoogleOAuthToken};
@@ -145,6 +145,18 @@ struct Lab {
     files: tempfile::TempDir,
 }
 
+const SYNC: SyncConfig = SyncConfig {
+    full_pass_interval: Duration::from_secs(3600),
+    first_retry: Duration::from_millis(10),
+    last_retry: Duration::from_millis(40),
+};
+
+fn secrets(files: &Path) -> Arc<FileSecretStore> {
+    let path = files.join("secrets.bin");
+    let store = FileSecretStore::with_params(path, "test", KdfParams::insecure_for_tests());
+    Arc::new(store)
+}
+
 fn mail(id: &str, headers: &str, body: &str) -> String {
     format!(
         "Message-ID: <{id}>\r\nFrom: Ann <ann@example.com>\r\nTo: {ME}\r\n\
@@ -173,24 +185,15 @@ impl Lab {
         let smtp = Arc::new(FakeSmtp::default());
         let google = Arc::new(FakeGoogle::default());
         let lists = Arc::new(FakeLists::default());
-        let secrets = FileSecretStore::with_params(
-            files.path().join("secrets.bin"),
-            "test",
-            KdfParams::insecure_for_tests(),
-        );
         let daemon = Daemon::start(Services {
             pool: db::connect(&path).await.unwrap(),
             read_pool: db::connect_readonly(&path).await.unwrap(),
             hub: Hub::new(),
-            secrets: Arc::new(secrets),
+            secrets: secrets(files.path()),
             oauth: google.clone(),
             imap: Arc::new(server.clone()),
             smtp: smtp.clone(),
-            sync: SyncConfig {
-                full_pass_interval: Duration::from_secs(3600),
-                first_retry: Duration::from_millis(10),
-                last_retry: Duration::from_millis(40),
-            },
+            sync: SYNC,
             one_click: lists.clone(),
             undo_time,
             agents,
@@ -216,6 +219,29 @@ impl Lab {
             let _: Value = lab.call(session, &open).await.unwrap();
         }
         lab
+    }
+
+    /// Stop the daemon and start a new one on the same files and servers, as
+    /// the next start of the program does. The sessions stay open.
+    async fn restart(&mut self) {
+        self.daemon.stop().await;
+        let path = self.files.path().join("postblox.db");
+        let old = &self.daemon;
+        self.daemon = Daemon::start(Services {
+            pool: db::connect(&path).await.unwrap(),
+            read_pool: db::connect_readonly(&path).await.unwrap(),
+            hub: Hub::new(),
+            secrets: secrets(self.files.path()),
+            oauth: self.google.clone(),
+            imap: old.imap.clone(),
+            smtp: old.smtp.clone(),
+            sync: SYNC,
+            one_click: old.one_click.clone(),
+            undo_time: old.undo_time,
+            agents: old.agents.clone(),
+        })
+        .await
+        .unwrap();
     }
 
     /// One account, with the mail that the server has.
@@ -1873,32 +1899,34 @@ async fn test_draft_needs_an_account_name_when_there_are_several() {
 }
 
 #[tokio::test]
-async fn test_restart_marks_interrupted_work() {
-    let lab = Lab::new(&[]).await;
+async fn test_restart_after_a_send_that_did_not_end_needs_the_person() {
+    let mut lab = Lab::new(&[]).await;
     let draft = lab.draft(&lab.agent, "ann@example.com").await;
     lab.agent(send(draft)).await.unwrap();
-    let pool = &lab.daemon.pool;
     let approval = lab.approvals().await.pop().unwrap();
+    // What a daemon leaves when it ends during a send: the person approved,
+    // and the send began.
+    let pool = &lab.daemon.pool;
     db::approvals::decide(pool, approval.id, ApprovalState::Running)
         .await
         .unwrap();
     db::drafts::claim_for_sending(pool, draft, false)
         .await
         .unwrap();
-    db::drafts::release_interrupted(pool).await.unwrap();
-    db::approvals::fail_interrupted(pool).await.unwrap();
-    assert_eq!(
-        code(lab.owner::<Value>(send(draft)).await),
-        ErrorCode::Conflict
-    );
+
+    lab.restart().await;
+
+    let view: DraftView = lab.owner(Op::DraftGet { id: draft }).await.unwrap();
+    assert_eq!(view.draft.send_state, Some(SendState::Unknown));
     let get = Op::ApprovalGet {
         id: approval.id,
         wait_seconds: 0,
     };
-    assert_eq!(lab.agent(get).await.unwrap()["status"], "failed");
-    let accounts: Vec<Account> = lab.owner(Op::AccountList {}).await.unwrap();
-    assert_ne!(accounts[0].sync_status, SyncStatus::Error);
-    assert_eq!(accounts[0].imap_security, TransportSecurity::Tls);
+    let answer = lab.agent(get).await.unwrap();
+    assert_eq!(answer["status"], "failed", "{answer}");
+    assert_eq!(answer["error"]["code"], "interrupted", "{answer}");
+    assert_eq!(code(lab.agent(send(draft)).await), ErrorCode::Conflict);
+    assert_eq!(lab.smtp.sent(), 0);
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, Notify};
 use tokio_rustls::TlsAcceptor;
 
+use super::support::WAIT;
 use super::Servers;
 
 pub struct Received {
@@ -25,7 +26,6 @@ pub enum AfterData {
     /// It takes the message.
     Take,
     /// It answers when the test calls [`SmtpServer::release`].
-    #[expect(dead_code, reason = "for a test that stops the daemon during a send")]
     Hold,
     /// It closes the connection without an answer, so that nobody knows
     /// whether the message went out.
@@ -44,9 +44,14 @@ pub struct SmtpServer {
 
 impl SmtpServer {
     /// Answer a message that [`AfterData::Hold`] holds.
-    #[expect(dead_code, reason = "for a test that stops the daemon during a send")]
     pub fn release(&self) {
         self.release.notify_one();
+    }
+
+    /// The next message. Panics when none comes in time.
+    pub async fn received(&mut self) -> Received {
+        let next = tokio::time::timeout(WAIT, self.messages.recv()).await;
+        next.expect("a message in time").expect("the server runs")
     }
 }
 

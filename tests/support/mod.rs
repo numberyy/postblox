@@ -107,6 +107,7 @@ impl Home {
         let mut command = Command::new(program);
         command
             .args(arguments)
+            .current_dir(self.path())
             .env("POSTBLOX_SOCKET", self.socket())
             .env("POSTBLOX_DB", self.database())
             .env("POSTBLOX_CONFIG", self.path().join("postblox.toml"))
@@ -118,18 +119,29 @@ impl Home {
     }
 
     pub fn run(&self, arguments: &[&str]) -> Output {
-        self.try_run(arguments)
+        self.run_with_input(arguments, "")
+    }
+
+    /// Run a command with `input` on its standard input.
+    pub fn run_with_input(&self, arguments: &[&str], input: &str) -> Output {
+        self.try_run(arguments, input)
             .unwrap_or_else(|| panic!("postblox {arguments:?} did not end in {ANSWER:?}"))
     }
 
     /// `None` when the command did not end in time. It is killed then.
-    fn try_run(&self, arguments: &[&str]) -> Option<Output> {
+    fn try_run(&self, arguments: &[&str], input: &str) -> Option<Output> {
         let mut child = self
             .command(arguments)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // A short text fits into the pipe, so the write does not wait for the
+        // command. The end of the pipe is the end of the input.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
         // Read both while the command runs: a full pipe stops it.
         let stdout = read_to_end(child.stdout.take().unwrap());
         let stderr = read_to_end(child.stderr.take().unwrap());
@@ -155,7 +167,7 @@ impl Drop for Home {
             eprintln!("log of the daemon:\n{text}");
         }
         // A panic here, after a failure, would end the whole test process.
-        if self.try_run(&["stop"]).is_none() {
+        if self.try_run(&["stop"], "").is_none() {
             eprintln!("the daemon did not stop");
         }
     }
@@ -312,6 +324,8 @@ pub struct Terminal {
     seen: Vec<u8>,
     /// All output that a check read, for a check that something never came.
     transcript: Vec<u8>,
+    /// What the output in `transcript` drew.
+    screen: Screen,
 }
 
 impl Terminal {
@@ -332,8 +346,8 @@ impl Terminal {
             .open(path.to_str().unwrap())
             .unwrap();
         let size = Winsize {
-            ws_row: 24,
-            ws_col: 80,
+            ws_row: ROWS as u16,
+            ws_col: COLUMNS as u16,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -377,43 +391,41 @@ impl Terminal {
             output,
             seen: Vec::new(),
             transcript: Vec::new(),
+            screen: Screen::new(),
         }
     }
 
-    /// Wait for a text. The next check looks only at the output after it, so
-    /// check the texts of one screen from the top. Only the changed parts of a
-    /// line are drawn, so one word is safer than a sentence.
+    /// Wait for a text that the output after the last found text writes or
+    /// changes. The next check looks only at the output after it, so check the
+    /// texts of one screen from the top.
     pub fn sees(&mut self, text: &str) {
         if !self.try_sees(text, WAIT) {
-            panic!("no '{text}' in {:?}", String::from_utf8_lossy(&self.seen));
+            panic!("no '{text}' on the screen:\n{}", self.screen);
         }
     }
 
     /// [`Terminal::sees`] for a check that repeats: `false` when the text did
     /// not come in `time`.
     pub fn try_sees(&mut self, text: &str, time: Duration) -> bool {
-        self.wait(Instant::now() + time, |seen| find(seen, text))
+        self.wait(Instant::now() + time, |terminal| terminal.find(text))
     }
 
     /// Wait for texts that come in any order.
     pub fn sees_all(&mut self, texts: &[&str]) {
-        let is_seen = self.wait(Instant::now() + WAIT, |seen| {
-            let ends: Option<Vec<usize>> = texts.iter().map(|text| find(seen, text)).collect();
+        let is_seen = self.wait(Instant::now() + WAIT, |terminal| {
+            let ends: Option<Vec<usize>> = texts.iter().map(|text| terminal.find(text)).collect();
             Some(ends?.into_iter().max().unwrap_or(0))
         });
         if !is_seen {
-            panic!(
-                "not all of {texts:?} in {:?}",
-                String::from_utf8_lossy(&self.seen)
-            );
+            panic!("not all of {texts:?} on the screen:\n{}", self.screen);
         }
     }
 
-    /// Read output until `found` gives the end of what it looks for, and
-    /// forget the output up to there.
-    fn wait(&mut self, deadline: Instant, found: impl Fn(&[u8]) -> Option<usize>) -> bool {
+    /// Read output until `found` gives the end of what it looks for in
+    /// `seen`, and forget the output up to there.
+    fn wait(&mut self, deadline: Instant, found: impl Fn(&Self) -> Option<usize>) -> bool {
         loop {
-            if let Some(end) = found(&self.seen) {
+            if let Some(end) = found(self) {
                 self.seen.drain(..end);
                 return true;
             }
@@ -423,7 +435,17 @@ impl Terminal {
             };
             self.seen.extend_from_slice(&bytes);
             self.transcript.extend_from_slice(&bytes);
+            self.screen.draw(&bytes, self.transcript.len());
         }
+    }
+
+    /// The end in `seen` of the first `text`. The program draws only the cells
+    /// that changed, so a text on the screen whose cells `seen` drew only in
+    /// part also counts. Reports to the terminal are only in the output.
+    fn find(&self, text: &str) -> Option<usize> {
+        let start = self.transcript.len() - self.seen.len();
+        let on_screen = self.screen.find(text, start).map(|end| end - start);
+        find(&self.seen, text).into_iter().chain(on_screen).min()
     }
 
     /// Everything that the checks read. Check first for a text that comes
@@ -434,6 +456,19 @@ impl Terminal {
 
     pub fn press(&mut self, keys: &str) {
         self.keys.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Press `keys` again until `text` comes, for a key that the program
+    /// refuses for a moment, such as y for a question that is new.
+    pub fn press_until(&mut self, keys: &str, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            self.press(keys);
+            if self.try_sees(text, Duration::from_millis(500)) {
+                return;
+            }
+        }
+        panic!("no '{text}' after {keys:?} on the screen:\n{}", self.screen);
     }
 
     /// Paste a text, as a terminal does when a file is dropped on it.
@@ -461,4 +496,183 @@ fn find(bytes: &[u8], text: &str) -> Option<usize> {
     let text = text.as_bytes();
     let start = bytes.windows(text.len()).position(|part| part == text)?;
     Some(start + text.len())
+}
+
+const ROWS: usize = 24;
+const COLUMNS: usize = 80;
+
+/// The cells of a terminal, from the output of a program. It knows only what
+/// the programs of postblox write: text, cursor moves and clearing.
+struct Screen {
+    /// The character of each cell, and the length of the output after the
+    /// part that drew it. The right half of a wide character is `None`.
+    rows: Vec<Vec<(Option<char>, usize)>>,
+    row: usize,
+    column: usize,
+    /// The start of a sequence that the next output ends.
+    rest: Vec<u8>,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self {
+            rows: vec![Self::blank(0); ROWS],
+            row: 0,
+            column: 0,
+            rest: Vec::new(),
+        }
+    }
+
+    fn blank(end: usize) -> Vec<(Option<char>, usize)> {
+        vec![(Some(' '), end); COLUMNS]
+    }
+
+    /// Draw `output`, which ends at `end` in the whole output.
+    fn draw(&mut self, output: &[u8], end: usize) {
+        let mut bytes = std::mem::take(&mut self.rest);
+        bytes.extend_from_slice(output);
+        let start = end - bytes.len();
+        let mut at = 0;
+        while at < bytes.len() {
+            match self.step(&bytes[at..], start + at) {
+                Some(length) => at += length,
+                None => {
+                    self.rest = bytes.split_off(at);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Apply the first sequence or character of `bytes`, which start at
+    /// `start` in the whole output. Returns its length, or `None` if it is
+    /// not complete.
+    fn step(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        match bytes[0] {
+            0x1b => match bytes.get(1)? {
+                b'[' => {
+                    let length = 3 + bytes[2..].iter().position(|b| (0x40..=0x7e).contains(b))?;
+                    self.control(&bytes[2..length - 1], bytes[length - 1], start + length);
+                    Some(length)
+                }
+                // Reports such as a title or the state of an agent end with
+                // BEL or ST.
+                b']' | b'P' | b'_' => {
+                    let ending = bytes[2..]
+                        .windows(2)
+                        .position(|pair| pair[0] == 0x07 || pair == b"\x1b\\");
+                    match ending {
+                        Some(index) if bytes[2 + index] == 0x07 => Some(3 + index),
+                        Some(index) => Some(4 + index),
+                        None if bytes.last() == Some(&0x07) => Some(bytes.len()),
+                        None => None,
+                    }
+                }
+                _ => Some(2),
+            },
+            b'\r' => {
+                self.column = 0;
+                Some(1)
+            }
+            b'\n' => {
+                self.next_row(start + 1);
+                Some(1)
+            }
+            0x08 => {
+                self.column = self.column.saturating_sub(1);
+                Some(1)
+            }
+            byte if byte < 0x20 || byte == 0x7f => Some(1),
+            byte => {
+                let length = match byte {
+                    0xf0.. => 4,
+                    0xe0.. => 3,
+                    0xc0.. => 2,
+                    _ => 1,
+                };
+                let part = bytes.get(..length)?;
+                let character = std::str::from_utf8(part)
+                    .map_or('\u{fffd}', |text| text.chars().next().unwrap_or('\u{fffd}'));
+                self.write(character, start + length);
+                Some(length)
+            }
+        }
+    }
+
+    fn control(&mut self, parameters: &[u8], command: u8, end: usize) {
+        let text = String::from_utf8_lossy(parameters);
+        let numbers: Vec<usize> = text.split(';').map(|n| n.parse().unwrap_or(1)).collect();
+        match (command, text.as_ref()) {
+            (b'H' | b'f', _) => {
+                self.row = numbers[0].clamp(1, ROWS) - 1;
+                self.column = numbers.get(1).copied().unwrap_or(1).clamp(1, COLUMNS) - 1;
+            }
+            (b'J', "2" | "3") | (b'h', "?1049") => self.rows = vec![Self::blank(end); ROWS],
+            (b'K', "" | "0") => {
+                for cell in &mut self.rows[self.row][self.column..] {
+                    *cell = (Some(' '), end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write(&mut self, character: char, end: usize) {
+        use unicode_width::UnicodeWidthChar;
+
+        let width = character.width().unwrap_or(0);
+        if width == 0 {
+            return;
+        }
+        if self.column + width > COLUMNS {
+            self.column = 0;
+            self.next_row(end);
+        }
+        let row = &mut self.rows[self.row];
+        row[self.column] = (Some(character), end);
+        if width == 2 {
+            row[self.column + 1] = (None, end);
+        }
+        self.column += width;
+    }
+
+    fn next_row(&mut self, end: usize) {
+        if self.row + 1 < ROWS {
+            self.row += 1;
+        } else {
+            self.rows.remove(0);
+            self.rows.push(Self::blank(end));
+        }
+    }
+
+    /// The end of the earliest drawing of `text` in a row that output after
+    /// `since` drew at least in part.
+    fn find(&self, text: &str, since: usize) -> Option<usize> {
+        let wanted: Vec<char> = text.chars().collect();
+        let mut earliest = None;
+        for row in &self.rows {
+            let cells: Vec<(char, usize)> = row
+                .iter()
+                .filter_map(|&(character, end)| Some((character?, end)))
+                .collect();
+            for part in cells.windows(wanted.len()) {
+                let is_text = part.iter().zip(&wanted).all(|(cell, c)| cell.0 == *c);
+                let end = part.iter().map(|cell| cell.1).max().unwrap_or(0);
+                if is_text && end > since && earliest.is_none_or(|known| end < known) {
+                    earliest = Some(end);
+                }
+            }
+        }
+        earliest
+    }
+}
+
+impl std::fmt::Display for Screen {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for row in &self.rows {
+            let line: String = row.iter().filter_map(|cell| cell.0).collect();
+            writeln!(formatter, "{}", line.trim_end())?;
+        }
+        Ok(())
+    }
 }
