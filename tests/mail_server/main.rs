@@ -1518,7 +1518,7 @@ async fn test_files_and_links_of_mail_for_the_person_and_for_agents() {
     search(&mut terminal, "subject:files");
     terminal.sees("[INBOX] Files");
     terminal.press("\r");
-    terminal.sees("Links  3  open: l");
+    terminal.sees("Links  open: l");
     terminal.press("o");
     terminal.sees("Type a part of the name");
     terminal.press("\r");
@@ -1558,7 +1558,7 @@ async fn test_files_and_links_of_mail_for_the_person_and_for_agents() {
     });
 
     terminal.press("q");
-    terminal.sees("Links  3  open: l");
+    terminal.sees("Links  open: l");
     terminal.press("l");
     terminal.sees("Type a part of the name");
     terminal.press("paypal\r");

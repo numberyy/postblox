@@ -1633,8 +1633,6 @@ async fn test_links_of_html_mail_reach_the_person_and_the_agent() {
     let links: Vec<Link> = lab.owner(Op::MessageLinks { id: one }).await.unwrap();
     let urls: Vec<&str> = links.iter().map(|link| link.url.as_str()).collect();
     assert_eq!(urls, ["https://a.example/ok?t=1", "https://b.example/"]);
-    let view: MessageView = lab.owner(Op::MessageGet { id: one }).await.unwrap();
-    assert_eq!(view.link_count, 2);
     let links: Vec<Link> = lab.owner(Op::MessageLinks { id: two }).await.unwrap();
     assert!(links.is_empty());
 }

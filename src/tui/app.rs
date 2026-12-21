@@ -1272,14 +1272,8 @@ impl App {
 
     fn load_links(&mut self) {
         let Some(reader) = &self.reader else { return };
-        let view = &reader.messages[reader.focus];
-        match view.link_count {
-            0 => self.say("This message has no links"),
-            _ => {
-                let id = view.message.head.id;
-                self.open_later(Op::MessageLinks { id }, Opened::Links);
-            }
-        }
+        let id = reader.messages[reader.focus].message.head.id;
+        self.open_later(Op::MessageLinks { id }, Opened::Links);
     }
 
     fn load_list(&mut self) {
@@ -1330,6 +1324,7 @@ impl App {
             })
             .collect();
         match items.len() {
+            0 => self.say("This message has no links"),
             1 => self.choose(items.remove(0).choice),
             _ => self.overlay = Some(Overlay::Picker(Picker::new("Links", items))),
         }

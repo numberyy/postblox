@@ -69,6 +69,9 @@ release.
   searches take about a sixth less time, and the program is 1 MB larger.
 - A search finds the copies of a message in other folders, such as All Mail of
   Gmail, in an index only. It takes about a seventh less time.
+- A conversation of HTML mail opens in about a ninth of the time. The daemon
+  finds the links of a message only when you press `l`, so the reader shows no
+  number of links.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

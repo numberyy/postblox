@@ -497,8 +497,6 @@ pub struct MessageView {
     pub is_cut: bool,
     /// Attached files.
     pub attachments: Vec<Attachment>,
-    /// Number of links, for [`Op::MessageLinks`].
-    pub link_count: usize,
     /// Whether the sender waits in the screener.
     pub is_new_sender: bool,
     /// As in [`Sender::warning`](crate::db::senders::Sender::warning).

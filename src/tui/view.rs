@@ -467,10 +467,7 @@ fn message_lines(view: &MessageView, columns: usize, theme: &Theme) -> Vec<Line<
         };
         add("", &format!("{more}see them: o  save all: S"));
     }
-    match view.link_count {
-        0 => {}
-        number => add("Links", &format!("{number}  open: l")),
-    }
+    add("Links", "open: l");
     if view.is_new_sender {
         add(
             "",

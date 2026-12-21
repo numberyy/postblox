@@ -303,11 +303,10 @@ pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64)
     }
 }
 
-/// The files and the number of links of a message.
+/// The files of a message.
 #[derive(Clone, Default)]
 struct Contents {
     attachments: Vec<Attachment>,
-    link_count: usize,
 }
 
 fn message_view(hit: &SearchHit, contents: Option<&Contents>) -> MessageView {
@@ -320,7 +319,6 @@ fn message_view(hit: &SearchHit, contents: Option<&Contents>) -> MessageView {
         },
         is_cut: false,
         attachments: contents.attachments,
-        link_count: contents.link_count,
         is_new_sender: hit.is_new_sender,
         sender_warning: hit.sender_warning.clone(),
     }
@@ -1225,8 +1223,8 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.sees_row("From", "other@example.com");
 }
 
-/// One open message with these files and this number of links.
-fn with_contents(names: &[&str], link_count: usize) -> Lab {
+/// One open message with these files.
+fn with_files(names: &[&str]) -> Lab {
     let mut lab = Lab::new(&["One"]);
     let message_id = lab.hits[0].message.id;
     let attachments = names.iter().map(|name| Attachment {
@@ -1242,16 +1240,10 @@ fn with_contents(names: &[&str], link_count: usize) -> Lab {
     });
     let contents = Contents {
         attachments: attachments.collect(),
-        link_count,
     };
     lab.contents.insert(message_id, contents);
     lab.key(KeyCode::Enter);
     lab
-}
-
-/// One open message with these files.
-fn with_files(names: &[&str]) -> Lab {
-    with_contents(names, 0)
 }
 
 /// Answer the request for a file of a message.
@@ -1272,16 +1264,15 @@ fn reply_file(lab: &mut Lab, text: Option<&str>) {
 }
 
 #[test]
-fn test_head_of_a_message_names_its_files_and_links() {
+fn test_head_of_a_message_names_its_files_and_the_key_for_links() {
     let mut lab = with_files(&["a.txt"]);
     lab.sees_row("Files", "a.txt (5 B)  see it: o");
-    assert!(!lab.screen().contains("Links"));
+    lab.sees_row("Links", "open: l");
     let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut lab = with_contents(&names, 3);
+    let mut lab = with_files(&names);
     lab.sees("5.txt (5 B)");
     lab.sees("and 2 more  see them: o  save all: S");
-    lab.sees_row("Links", "3  open: l");
     assert!(!lab.screen().contains("6.txt"));
 }
 
@@ -1373,7 +1364,7 @@ fn link(text: &str, url: &str, named_host: Option<&str>) -> Link {
 
 /// One open message whose links were asked for.
 fn with_links(links: &[Link]) -> Lab {
-    let mut lab = with_contents(&[], links.len());
+    let mut lab = with_files(&[]);
     lab.press("l");
     lab.reply(Ok(serde_json::to_value(links).unwrap()));
     lab
@@ -1403,7 +1394,13 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
     lab.sees_row("To", "help@a.example");
     let mut lab = with_files(&[]);
     lab.press("l");
+    let id = lab.hits[0].message.id;
+    let asked = lab.calls.last().map(|call| &call.op);
+    assert!(matches!(asked, Some(Op::MessageLinks { id: asked }) if *asked == id));
+    assert!(!lab.screen().contains("This message has no links"));
+    lab.reply(Ok(json!([])));
     lab.sees("This message has no links");
+    assert!(lab.app.overlay.is_none());
     assert!(lab.calls.is_empty());
 }
 
