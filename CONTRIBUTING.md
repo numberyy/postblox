@@ -82,8 +82,9 @@ These are hard rules, not suggestions — a violation is a PR comment.
 - New module → tests for that module. No exceptions.
 - Database tests use an in-memory pool: `db::test_pool()`. Tests of sync and of
   the daemon use a mail server in memory: `imap::fake::FakeServer`.
-- `tests/program.rs` starts the real program. `tests/mail_server/` uses a real
-  IMAP server.
+- `tests/program.rs` starts the real program. `tests/mail_server/` starts it
+  with a real IMAP server. Both use `tests/support/`, which gives each test its
+  own directory and puts a deadline on each wait.
 - Edge cases (empty/zero, one, many, boundary, malformed, unicode,
   concurrent) are mandatory, not optional.
 - Test naming: `test_<thing>_<scenario>_<expected_result>`.

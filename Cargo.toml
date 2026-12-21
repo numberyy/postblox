@@ -102,7 +102,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
-rustix = { version = "1.1.6", features = ["pty", "termios"] }
+rustix = { version = "1.1.6", features = ["pty", "stdio", "termios"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]

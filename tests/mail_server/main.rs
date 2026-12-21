@@ -1,28 +1,26 @@
-//! The daemon against a real IMAP server and a small SMTP server that speak
-//! TLS. Start it with `just test-mail-server`, which brings up Dovecot.
+//! The real program against a real IMAP server and a small SMTP server that
+//! speak TLS. Start it with `just test-mail-server`, which brings up Dovecot.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use postblox::auth::MailCredential;
-use postblox::config::AgentsConfig;
-use postblox::daemon::{Daemon, Services};
-use postblox::db::{self, accounts::NewAccount, search::SearchHit};
+use postblox::db::{accounts::NewAccount, search::SearchHit};
 use postblox::imap::{FetchedMessage, ImapConnector, ImapSession, LiveConnector};
-use postblox::ipc::{self, Client, ClientError, Hub};
+use postblox::ipc::{Client, ClientError};
 use postblox::models::{Account, Approval, AuthKind, MessageId, TransportSecurity};
 use postblox::net::MailServer;
-use postblox::oauth::google::GoogleOAuthHttpClient;
-use postblox::one_click::OneClickClient;
 use postblox::ops::{Change, Credential, Op, Role};
-use postblox::secrets::file::FileSecretStore;
-use postblox::smtp::LiveSubmitter;
 use postblox::tools::Tool;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use smtp::AfterData;
+use support::{Home, SECRETS};
 
 mod smtp;
+#[path = "../support/mod.rs"]
+mod support;
 
 /// What the script of this test says about the servers.
 struct Servers {
@@ -76,52 +74,53 @@ impl Servers {
     }
 }
 
+/// Mail goes out without a hold.
+const AT_ONCE: &str = "[sending]\nundo_seconds = 0\n";
+
+/// The program, and a person and an agent who use it.
 struct Lab {
     owner: Client,
     agent: Client,
-    server: ipc::Server,
-    daemon: Arc<Daemon>,
-    _directory: tempfile::TempDir,
+    /// The Dovecot user of this test alone: one server serves the whole run,
+    /// and it keeps the mail of each user.
+    user: String,
+    home: Home,
 }
 
 impl Lab {
-    async fn new() -> Self {
-        // The first test of the process sets it for all.
-        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("postblox.db");
-        let socket = directory.path().join("postblox.sock");
-        let hub = Hub::new();
-        let secrets = FileSecretStore::new(directory.path().join("secrets.bin"), "test");
-        let daemon = Daemon::start(Services {
-            pool: db::connect(&path).await.unwrap(),
-            read_pool: db::connect_readonly(&path).await.unwrap(),
-            hub: hub.clone(),
-            secrets: Arc::new(secrets),
-            oauth: Arc::new(GoogleOAuthHttpClient::new().unwrap()),
-            imap: Arc::new(LiveConnector),
-            smtp: Arc::new(LiveSubmitter),
-            sync: Default::default(),
-            one_click: Arc::new(OneClickClient::new().unwrap()),
-            undo_time: std::time::Duration::ZERO,
-            agents: AgentsConfig::default(),
-        })
-        .await
-        .unwrap();
-        let server = ipc::listen(&socket, daemon.clone(), hub).await.unwrap();
+    /// Start the daemon with `settings` in its postblox.toml.
+    async fn new(user: &str, settings: &str) -> Self {
+        let home = Home::new();
+        home.configure(&format!("{SECRETS}{settings}"));
+        let started = home.run(&["accounts"]);
+        let error = String::from_utf8_lossy(&started.stderr);
+        assert!(started.status.success(), "{error}");
+        let socket = home.socket();
         let connect = |role| Client::connect(&socket, role, "test");
         Self {
             owner: connect(Role::Owner).await.unwrap().0,
             agent: connect(Role::Agent).await.unwrap().0,
-            server,
-            daemon,
-            _directory: directory,
+            user: user.into(),
+            home,
         }
     }
 
-    async fn stop(self) {
-        self.server.shutdown().await;
-        self.daemon.stop().await;
+    /// The account of the user of this test.
+    fn account(&self, imap: &MailServer, smtp: &MailServer) -> NewAccount {
+        NewAccount {
+            email: self.user.clone(),
+            display_name: Some("Zoë Müller".into()),
+            auth_kind: AuthKind::Password,
+            imap_host: imap.host.clone(),
+            imap_port: imap.port.into(),
+            imap_security: imap.security,
+            smtp_host: smtp.host.clone(),
+            smtp_port: smtp.port.into(),
+            smtp_security: smtp.security,
+            tls_fingerprint: imap.tls_fingerprint.clone(),
+            username: None,
+            server_saves_sent: false,
+        }
     }
 
     async fn add(&self, account: NewAccount, password: &str) -> Result<Account, ClientError> {
@@ -165,23 +164,6 @@ impl Lab {
     }
 }
 
-fn account(user: &str, imap: &MailServer, smtp: &MailServer) -> NewAccount {
-    NewAccount {
-        email: user.into(),
-        display_name: Some("Zoë Müller".into()),
-        auth_kind: AuthKind::Password,
-        imap_host: imap.host.clone(),
-        imap_port: imap.port.into(),
-        imap_security: imap.security,
-        smtp_host: smtp.host.clone(),
-        smtp_port: smtp.port.into(),
-        smtp_security: smtp.security,
-        tls_fingerprint: imap.tls_fingerprint.clone(),
-        username: None,
-        server_saves_sent: false,
-    }
-}
-
 fn mail(subject: &str) -> Vec<u8> {
     format!(
         "Message-ID: <{subject}@example.com>\r\nFrom: Ann <ann@example.com>\r\n\
@@ -214,9 +196,9 @@ fn subjects(messages: &[FetchedMessage]) -> Vec<String> {
 #[ignore = "needs Dovecot: just test-mail-server"]
 async fn test_account_is_stored_only_when_both_servers_accept_it() {
     let servers = Servers::from_environment();
-    let smtp = smtp::start(&servers, TransportSecurity::Tls).await;
-    let lab = Lab::new().await;
-    let good = account("check@example.com", &servers.imap, &smtp.address);
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let lab = Lab::new("check@example.com", "").await;
+    let good = lab.account(&servers.imap, &smtp.address);
 
     let wrong_password = lab.add(good.clone(), "wrong").await.unwrap_err();
     assert!(
@@ -242,14 +224,13 @@ async fn test_account_is_stored_only_when_both_servers_accept_it() {
     let accounts: Vec<Account> = lab.owner.call(&Op::AccountList {}).await.unwrap();
     assert!(accounts.is_empty());
     lab.add(good, "pass").await.unwrap();
-    lab.stop().await;
 }
 
 #[tokio::test]
 #[ignore = "needs Dovecot: just test-mail-server"]
 async fn test_mail_stays_the_same_on_the_server_and_in_postblox() {
     let servers = Servers::from_environment();
-    let smtp = smtp::start(&servers, TransportSecurity::Tls).await;
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
     let user = "sync@example.com";
     let mut other = servers.other_client(user).await;
     for subject in ["first", "second"] {
@@ -260,8 +241,8 @@ async fn test_mail_stays_the_same_on_the_server_and_in_postblox() {
     other.select("INBOX").await.unwrap();
     other.store_flags(&uids, &[], &seen).await.unwrap();
 
-    let lab = Lab::new().await;
-    let new = account(user, &servers.imap, &smtp.address);
+    let lab = Lab::new(user, "").await;
+    let new = lab.account(&servers.imap, &smtp.address);
     lab.add(new, "pass").await.unwrap();
     let first = lab.wait_for("subject:first").await.message;
     let second = lab.wait_for("subject:second").await.message;
@@ -311,8 +292,7 @@ async fn test_mail_stays_the_same_on_the_server_and_in_postblox() {
     other.expunge(&uids).await.unwrap();
     for _ in 0..200 {
         if lab.find("in:inbox").await.is_empty() {
-            other.logout().await;
-            return lab.stop().await;
+            return other.logout().await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -323,10 +303,10 @@ async fn test_mail_stays_the_same_on_the_server_and_in_postblox() {
 #[ignore = "needs Dovecot: just test-mail-server"]
 async fn test_mail_that_arrives_during_a_download_is_not_late() {
     let servers = Servers::from_environment();
-    let smtp = smtp::start(&servers, TransportSecurity::Tls).await;
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
     let user = "busy@example.com";
-    let lab = Lab::new().await;
-    let new = account(user, &servers.imap, &smtp.address);
+    let lab = Lab::new(user, "").await;
+    let new = lab.account(&servers.imap, &smtp.address);
     lab.add(new, "pass").await.unwrap();
     let mut other = servers.other_client(user).await;
     for round in 0..8 {
@@ -340,7 +320,6 @@ async fn test_mail_that_arrives_during_a_download_is_not_late() {
         lab.wait_for(&format!("subject:small{round}x9")).await;
     }
     other.logout().await;
-    lab.stop().await;
 }
 
 #[tokio::test]
@@ -351,11 +330,11 @@ async fn test_agent_mail_leaves_after_the_approval_and_is_kept_in_sent() {
         ("tls@example.com", TransportSecurity::Tls),
         ("starttls@example.com", TransportSecurity::Starttls),
     ] {
-        let mut smtp = smtp::start(&servers, security).await;
-        let lab = Lab::new().await;
-        let new = account(user, &servers.imap, &smtp.address);
+        let mut smtp = smtp::start(&servers, security, AfterData::Take);
+        let lab = Lab::new(user, AT_ONCE).await;
+        let new = lab.account(&servers.imap, &smtp.address);
         lab.add(new, "pass").await.unwrap();
-        let file = lab._directory.path().join("größe.txt");
+        let file = lab.home.path().join("größe.txt");
         std::fs::write(&file, "12 cm").unwrap();
         let draft = lab
             .agent(json!({"name": "draft", "arguments": {
@@ -388,6 +367,5 @@ async fn test_agent_mail_leaves_after_the_approval_and_is_kept_in_sent() {
         let mut other = servers.other_client(user).await;
         assert_eq!(on_server(&mut other, "Sent").await.len(), 1);
         other.logout().await;
-        lab.stop().await;
     }
 }

@@ -44,7 +44,8 @@ const WATCH_CHARS: usize = 20_000;
 enum Command {
     #[command(flatten)]
     Tool(Tool),
-    /// Wait for new mail. Prints each message as one line of JSON.
+    /// Wait for new mail. Prints each message as one line of JSON, after a
+    /// line on standard error that says that it waits.
     Watch {
         /// Stop after the first message.
         #[arg(long)]
@@ -124,6 +125,7 @@ fn watch(once: bool) -> anyhow::Result<()> {
     runtime()?.block_on(async {
         let (client, mut events) = launch::connect_or_start(Role::Agent, "cli").await?;
         client.subscribe(&[Topic::MailNew]).await?;
+        eprintln!("postblox: waiting for new mail");
         while let Some(event) = events.recv().await {
             if event.topic == Topic::Lagged {
                 eprintln!("postblox: some messages are not shown here; search for them");

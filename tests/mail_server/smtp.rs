@@ -6,7 +6,8 @@ use postblox::models::TransportSecurity;
 use postblox::net::MailServer;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, Notify};
 use tokio_rustls::TlsAcceptor;
 
 use super::Servers;
@@ -17,13 +18,50 @@ pub struct Received {
     pub data: Vec<u8>,
 }
 
+/// What the server does after the text of a message. It first gives the
+/// message to the test in each case.
+#[derive(Clone, Copy)]
+pub enum AfterData {
+    /// It takes the message.
+    Take,
+    /// It answers when the test calls [`SmtpServer::release`].
+    #[expect(dead_code, reason = "for a test that stops the daemon during a send")]
+    Hold,
+    /// It closes the connection without an answer, so that nobody knows
+    /// whether the message went out.
+    #[expect(dead_code, reason = "for a test of a send with an unknown result")]
+    Close,
+}
+
 pub struct SmtpServer {
     pub address: MailServer,
     pub messages: mpsc::Receiver<Received>,
+    release: Arc<Notify>,
+    /// The server has its own thread: a test that waits for the program
+    /// blocks the thread of the test.
+    runtime: Option<Runtime>,
 }
 
-pub async fn start(servers: &Servers, security: TransportSecurity) -> SmtpServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+impl SmtpServer {
+    /// Answer a message that [`AfterData::Hold`] holds.
+    #[expect(dead_code, reason = "for a test that stops the daemon during a send")]
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+impl Drop for SmtpServer {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            // The test runs in a runtime, where a runtime must not wait for its end.
+            runtime.shutdown_background();
+        }
+    }
+}
+
+pub fn start(servers: &Servers, security: TransportSecurity, after: AfterData) -> SmtpServer {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = MailServer {
         host: "127.0.0.1".into(),
         port: listener.local_addr().unwrap().port(),
@@ -32,14 +70,28 @@ pub async fn start(servers: &Servers, security: TransportSecurity) -> SmtpServer
     };
     let tls = TlsAcceptor::from(Arc::clone(&servers.tls));
     let (sender, messages) = mpsc::channel(8);
-    tokio::spawn(async move {
+    let release = Arc::new(Notify::new());
+    let held = Arc::clone(&release);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.spawn(async move {
+        let listener = TcpListener::from_std(listener).unwrap();
         while let Ok((stream, _)) = listener.accept().await {
-            let (tls, sender) = (tls.clone(), sender.clone());
+            let (tls, sender, held) = (tls.clone(), sender.clone(), Arc::clone(&held));
             // A client that leaves early ends its own connection only.
-            tokio::spawn(async move { serve(stream, security, tls, sender).await.ok() });
+            let served = serve(stream, security, tls, sender, after, held);
+            tokio::spawn(async move { served.await.ok() });
         }
     });
-    SmtpServer { address, messages }
+    SmtpServer {
+        address,
+        messages,
+        release,
+        runtime: Some(runtime),
+    }
 }
 
 async fn serve(
@@ -47,6 +99,8 @@ async fn serve(
     security: TransportSecurity,
     tls: TlsAcceptor,
     sender: mpsc::Sender<Received>,
+    after: AfterData,
+    held: Arc<Notify>,
 ) -> std::io::Result<()> {
     if security == TransportSecurity::Starttls {
         stream.write_all(b"220 test\r\n").await?;
@@ -63,16 +117,18 @@ async fn serve(
             plain.write_all(b"250-test\r\n250 STARTTLS\r\n").await?;
         }
         stream = plain.into_inner();
-        return talk(tls.accept(stream).await?, sender).await;
+        return talk(tls.accept(stream).await?, sender, after, held).await;
     }
     let mut stream = tls.accept(stream).await?;
     stream.write_all(b"220 test\r\n").await?;
-    talk(stream, sender).await
+    talk(stream, sender, after, held).await
 }
 
 async fn talk(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     sender: mpsc::Sender<Received>,
+    after: AfterData,
+    held: Arc<Notify>,
 ) -> std::io::Result<()> {
     use base64::Engine;
 
@@ -133,6 +189,11 @@ async fn talk(
                     },
                 );
                 sender.send(received).await.expect("the test waits");
+                match after {
+                    AfterData::Take => {}
+                    AfterData::Hold => held.notified().await,
+                    AfterData::Close => return Ok(()),
+                }
                 "250 taken\r\n"
             }
             "QUIT" => {
