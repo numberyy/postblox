@@ -12,6 +12,9 @@ use crate::models::{
 /// A message to insert.
 #[derive(Debug, Clone)]
 pub struct NewMessage {
+    /// Id of the message. Sync makes it before the insert, to name the
+    /// directory of the files of the message.
+    pub id: MessageId,
     /// Account of the message.
     pub account_id: AccountId,
     /// Folder of the message.
@@ -112,7 +115,6 @@ pub async fn create(
     executor: impl SqliteExecutor<'_>,
     new: &NewMessage,
 ) -> Result<MessageId, DbError> {
-    let id = MessageId::new();
     sqlx::query(
         "INSERT INTO messages \
          (id, account_id, folder_id, thread_id, uid, message_id_header, in_reply_to, \
@@ -120,7 +122,7 @@ pub async fn create(
           subject, snippet, text_body, html_body, raw_size, flags, internal_date, sent_at) \
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
-    .bind(id)
+    .bind(new.id)
     .bind(new.account_id)
     .bind(new.folder_id)
     .bind(new.thread_id)
@@ -144,7 +146,7 @@ pub async fn create(
     .bind(new.sent_at)
     .execute(executor)
     .await?;
-    Ok(id)
+    Ok(new.id)
 }
 
 /// Look up a message.
@@ -411,6 +413,7 @@ pub async fn delete(
 #[cfg(test)]
 pub(crate) fn test_message(account_id: AccountId, folder_id: FolderId, uid: i64) -> NewMessage {
     NewMessage {
+        id: MessageId::new(),
         account_id,
         folder_id,
         thread_id: None,
@@ -468,8 +471,12 @@ mod tests {
         let stored = get(&pool, id).await.unwrap().unwrap();
         assert_eq!((stored.head.id, stored.head.uid), (id, 1));
         assert_eq!(stored.text_body, message.text_body);
-        assert!(create(&pool, &message).await.is_err());
-        assert!(get(&pool, MessageId::new()).await.unwrap().is_none());
+        let again = NewMessage {
+            id: MessageId::new(),
+            ..message
+        };
+        assert!(create(&pool, &again).await.is_err());
+        assert!(get(&pool, again.id).await.unwrap().is_none());
     }
 
     #[tokio::test]

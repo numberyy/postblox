@@ -11,7 +11,8 @@ use postblox::attachments;
 use postblox::db::{self, accounts::NewAccount, folders::NewFolder, messages::NewMessage};
 use postblox::mail::{Disposition, ParsedAttachment};
 use postblox::models::{
-    AccountId, AddressList, AttachmentId, AuthKind, FolderRole, MessageFlags, TransportSecurity,
+    AccountId, AddressList, AttachmentId, AuthKind, FolderRole, MessageFlags, MessageId,
+    TransportSecurity,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
@@ -265,6 +266,7 @@ async fn add_picture(pool: &SqlitePool, files: &Path, account_id: AccountId) -> 
         selectable: true,
     };
     let message = NewMessage {
+        id: MessageId::new(),
         account_id,
         folder_id: db::folders::upsert(pool, &folder).await.unwrap(),
         thread_id: None,
@@ -297,12 +299,10 @@ async fn add_picture(pool: &SqlitePool, files: &Path, account_id: AccountId) -> 
         disposition: Disposition::Attachment,
         content_id: None,
     };
-    let mut tx = pool.begin().await.unwrap();
-    let id = db::messages::create(&mut *tx, &message).await.unwrap();
-    attachments::store(&mut tx, files, id, &[picture])
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    let id = db::messages::create(pool, &message).await.unwrap();
+    for row in attachments::save(files, id, &[picture]).await.unwrap() {
+        db::attachments::create(pool, &row).await.unwrap();
+    }
     let stored = db::attachments::list_for_message(pool, id).await.unwrap();
     stored[0].id
 }

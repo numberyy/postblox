@@ -372,7 +372,8 @@ struct StoredMessage {
     is_news: bool,
 }
 
-/// Store downloaded messages in one transaction.
+/// Store downloaded messages in one transaction. Their files are written
+/// before it, so that other work on the database does not wait for them.
 async fn store(
     pool: &SqlitePool,
     folder: &Folder,
@@ -391,13 +392,26 @@ async fn store(
     let parsed: Vec<ParsedEmail> = fetched.iter().map(read).collect();
     let root = attachments::attachment_root(pool).await?;
 
-    let mut tx = db::write(pool).await?;
-    let mut stored = Vec::with_capacity(fetched.len());
     let mut with_files = Vec::new();
-    let mut known = None;
     let result = async {
-        for (message, mut email) in fetched.iter().zip(parsed) {
+        let mut emails = Vec::with_capacity(parsed.len());
+        for mut email in parsed {
+            let id = MessageId::new();
             let files = std::mem::take(&mut email.attachments);
+            let rows = match files.is_empty() {
+                true => Vec::new(),
+                false => {
+                    with_files.push(id);
+                    attachments::save(&root, id, &files).await?
+                }
+            };
+            emails.push((id, email, rows));
+        }
+
+        let mut tx = db::write(pool).await?;
+        let mut stored = Vec::with_capacity(fetched.len());
+        let mut known = None;
+        for (message, (id, email, files)) in fetched.iter().zip(emails) {
             let thread = db::threads::assign(
                 &mut tx,
                 folder.account_id,
@@ -412,11 +426,10 @@ async fn store(
             let is_blocked =
                 note_people(&mut tx, folder.role, &email, is_arrival, &mut known).await?;
             let is_news = is_arrival && !is_blocked && is_news(&mut tx, folder, &email).await?;
-            let row = new_message(folder, thread, message, email);
-            let id = db::messages::create(&mut *tx, &row).await?;
-            if !files.is_empty() {
-                with_files.push(id);
-                attachments::store(&mut tx, &root, id, &files).await?;
+            let row = new_message(folder, id, thread, message, email);
+            db::messages::create(&mut *tx, &row).await?;
+            for file in &files {
+                db::attachments::create(&mut *tx, file).await?;
             }
             stored.push(StoredMessage {
                 id,
@@ -428,19 +441,15 @@ async fn store(
         threads.sort_unstable();
         threads.dedup();
         db::threads::refresh(&mut tx, &threads).await?;
-        Ok::<_, SyncError>(())
+        tx.commit().await?;
+        Ok::<_, SyncError>(stored)
     }
     .await;
 
-    let result = match result {
-        Ok(()) => tx.commit().await.map_err(SyncError::from),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
+    if result.is_err() {
         attachments::remove_for_messages(&root, &with_files).await;
-        return Err(error);
     }
-    Ok(stored)
+    result
 }
 
 /// Whether a message that just came is new to the person. A label or a move
@@ -512,12 +521,14 @@ const SNIPPET_CHARS: usize = 200;
 
 fn new_message(
     folder: &Folder,
+    id: MessageId,
     thread_id: ThreadId,
     fetched: &FetchedMessage,
     parsed: ParsedEmail,
 ) -> db::messages::NewMessage {
     let snippet = parsed.text_body.as_deref().map(snippet);
     db::messages::NewMessage {
+        id,
         account_id: folder.account_id,
         folder_id: folder.id,
         thread_id: Some(thread_id),
@@ -570,6 +581,33 @@ mod tests {
         assert_eq!(snippet(""), "");
         let long = "é".repeat(500);
         assert_eq!(snippet(&long).chars().count(), SNIPPET_CHARS);
+    }
+
+    #[tokio::test]
+    async fn test_store_that_fails_leaves_no_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = db::connect(&directory.path().join("x.db")).await.unwrap();
+        let account = db::test_account(&pool).await;
+        let id = db::folders::test_folder(&pool, account, "INBOX", FolderRole::Inbox).await;
+        let folder = db::folders::get(&pool, id).await.unwrap().unwrap();
+        // A message of a folder that is gone can not be inserted.
+        db::folders::delete(&pool, id).await.unwrap();
+        let raw = "Message-ID: <f@x>\r\nFrom: a@example.com\r\nMIME-Version: 1.0\r\n\
+                   Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\ntext\r\n\
+                   --b\r\nContent-Disposition: attachment; filename=\"a.csv\"\r\n\r\n\
+                   1,2\r\n--b--\r\n";
+        let fetched = FetchedMessage {
+            uid: 1,
+            flags: MessageFlags::default(),
+            internal_date: None,
+            raw: raw.into(),
+        };
+
+        assert!(store(&pool, &folder, &[fetched]).await.is_err());
+
+        let root = attachments::attachment_root(&pool).await.unwrap();
+        let left = std::fs::read_dir(&root).map_or(0, |files| files.count());
+        assert_eq!(left, 0, "{}", root.display());
     }
 
     #[test]

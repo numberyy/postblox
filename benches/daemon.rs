@@ -17,7 +17,8 @@ use postblox::db::{
 use postblox::imap::fake::FakeServer;
 use postblox::ipc::{self, Client, Hub};
 use postblox::models::{
-    AccountId, Action, AuthKind, Effect, FolderId, FolderRole, ThreadId, TransportSecurity,
+    AccountId, Action, AuthKind, Effect, FolderId, FolderRole, MessageId, ThreadId,
+    TransportSecurity,
 };
 use postblox::oauth::google::GoogleOAuthHttpClient;
 use postblox::one_click::OneClickClient;
@@ -85,6 +86,7 @@ async fn fill(pool: &SqlitePool) -> anyhow::Result<ThreadId> {
         let thread = db::threads::create(&mut *tx, account, None).await?;
         let date = chrono::Utc::now() - chrono::Duration::minutes(uid);
         let message = NewMessage {
+            id: MessageId::new(),
             account_id: account,
             folder_id: inbox,
             thread_id: Some(thread),
@@ -131,6 +133,7 @@ async fn fill_conversation(
         let date = chrono::Utc::now() - chrono::Duration::minutes(MESSAGES + 100 - index);
         let earlier: Vec<String> = (0..index).map(|one| format!("<{}>", id(one))).collect();
         let message = NewMessage {
+            id: MessageId::new(),
             account_id: account,
             folder_id: inbox,
             thread_id: Some(thread),

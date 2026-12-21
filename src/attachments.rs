@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
@@ -52,44 +52,41 @@ pub(crate) fn guess_content_type_for_path(path: &Path) -> String {
         .to_string()
 }
 
-/// Save the attachments of a message and insert their rows.
+/// Write the files of a message below `root`. Returns their rows, which the
+/// caller inserts with the message. The files are written before the
+/// transaction, so that other work on the database does not wait for them.
 ///
-/// When this fails, the caller drops the transaction and calls
+/// When this or a later step fails, the caller calls
 /// [`remove_for_messages`].
 ///
 /// # Errors
 ///
-/// Returns [`AttachmentError::Io`] if a file can not be written and
-/// [`AttachmentError::Db`] if a row can not be inserted.
-pub async fn store(
-    tx: &mut Transaction<'_, Sqlite>,
+/// Returns [`AttachmentError::Io`] if a file can not be written.
+pub async fn save(
     root: &Path,
     message_id: MessageId,
     attachments: &[ParsedAttachment],
-) -> Result<(), AttachmentError> {
+) -> Result<Vec<db::attachments::NewAttachment>, AttachmentError> {
+    let mut rows = Vec::with_capacity(attachments.len());
     for (index, attachment) in attachments.iter().enumerate() {
         let filename = file_name(&attachment.filename);
         // Relative, so that the person can move the directory.
         let storage_path = format!("{message_id}/{:03}_{filename}", index + 1);
         write(&root.join(&storage_path), &attachment.data).await?;
-        db::attachments::create(
-            &mut **tx,
-            &db::attachments::NewAttachment {
-                message_id,
-                filename,
-                content_type: attachment.content_type.clone(),
-                content_id: attachment.content_id.clone(),
-                size_bytes: attachment.data.len() as i64,
-                disposition: match attachment.disposition {
-                    Disposition::Inline => AttachmentDisposition::Inline,
-                    Disposition::Attachment => AttachmentDisposition::Attachment,
-                },
-                storage_path,
+        rows.push(db::attachments::NewAttachment {
+            message_id,
+            filename,
+            content_type: attachment.content_type.clone(),
+            content_id: attachment.content_id.clone(),
+            size_bytes: attachment.data.len() as i64,
+            disposition: match attachment.disposition {
+                Disposition::Inline => AttachmentDisposition::Inline,
+                Disposition::Attachment => AttachmentDisposition::Attachment,
             },
-        )
-        .await?;
+            storage_path,
+        });
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// Delete the stored files of messages that are gone.
@@ -347,7 +344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_then_remove_keeps_files_beside_the_database() {
+    async fn test_save_then_remove_keeps_files_beside_the_database() {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::connect(&dir.path().join("postblox.db"))
             .await
@@ -366,11 +363,9 @@ mod tests {
         let real = dir.path().canonicalize().unwrap();
         assert_eq!(root, real.join("attachments"));
 
-        let mut tx = pool.begin().await.unwrap();
-        store(&mut tx, &root, message_id, &attachments)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        for row in save(&root, message_id, &attachments).await.unwrap() {
+            db::attachments::create(&pool, &row).await.unwrap();
+        }
 
         let stored = db::attachments::list_for_message(&pool, message_id)
             .await

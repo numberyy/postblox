@@ -88,6 +88,9 @@ release.
 - A new message in a folder of 5,000 is synced in about a third of the time. When
   the server tells what changed (`CONDSTORE`), the account reads only those
   messages from the database, not all messages of the folder.
+- During a download of mail with big files, your changes wait less for the
+  database: about 4 ms, not 30 ms, with files of 4 MiB. The files are written
+  before the transaction, not in it.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
