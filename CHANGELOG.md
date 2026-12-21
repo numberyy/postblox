@@ -91,6 +91,9 @@ release.
 - During a download of mail with big files of 4 MiB, your changes wait about a
   tenth as long for the database. The files are written before the
   transaction, not in it.
+- Each command to a mail server goes out at once. Before, the second part of a
+  command waited for the server to confirm the first part, about 40 ms on
+  Linux. The tests with a real mail server take about a ninth less time.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
