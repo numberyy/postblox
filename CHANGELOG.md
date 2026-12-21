@@ -63,6 +63,8 @@ release.
   the time.
 - The list of conversations takes about a third less time. It reads an index,
   not each message with its text.
+- A search takes a quarter to a third less time. SQLite maps up to 256 MiB of
+  the database file into memory.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

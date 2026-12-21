@@ -31,6 +31,9 @@ pub enum DbError {
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
+/// The bytes of the database file that SQLite maps into memory: 256 MiB.
+const MMAP_SIZE: i64 = 256 * 1024 * 1024;
+
 /// Open the database at `path`, creating it if missing, and run pending
 /// migrations. Enables WAL + foreign keys.
 ///
@@ -47,7 +50,11 @@ pub async fn connect(path: &Path) -> Result<SqlitePool, DbError> {
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(5));
+        .busy_timeout(std::time::Duration::from_secs(5))
+        // A search reads more pages than the page cache holds. Mapped pages
+        // come from the cache of the system without a copy, for all
+        // connections.
+        .pragma("mmap_size", MMAP_SIZE.to_string());
 
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
@@ -159,6 +166,17 @@ mod tests {
         };
         let many = futures::future::join_all((0..8).map(|_| change())).await;
         assert!(many.iter().all(Result::is_ok), "{many:?}");
+    }
+
+    #[tokio::test]
+    async fn test_connect_new_file_maps_256_mib() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect(&directory.path().join("x.db")).await.unwrap();
+        let size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(size, MMAP_SIZE);
     }
 
     #[tokio::test]
