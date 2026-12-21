@@ -270,11 +270,17 @@ impl ImapSession for Session {
         tokio::task::yield_now().await;
         let mut state = self.read()?;
         state.fetches += 1;
-        let undelivered = state.undelivered.clone();
-        let messages = &state.folder(&self.selected).messages;
-        let found = messages
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let State {
+            folders,
+            undelivered,
+            ..
+        } = &*state;
+        let folder = folders.get(&self.selected).expect("BUG: unknown folder");
+        let found = folder
+            .messages
             .iter()
-            .filter(|message| uids.contains(&message.uid) && !undelivered.contains(&message.uid))
+            .filter(|message| wanted.contains(&message.uid) && !undelivered.contains(&message.uid))
             .map(|message| FetchedMessage {
                 uid: message.uid,
                 flags: MessageFlags::from(message.flags.clone()),
