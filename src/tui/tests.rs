@@ -1,6 +1,7 @@
 //! Tests of the whole program without a terminal and without a daemon: keys
 //! go in, requests and pictures come out.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,6 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::app::{App, Call, Errand};
-use super::composer::Field;
 use super::pictures::Pictures;
 use super::theme::ThemeName;
 use super::view;
@@ -26,8 +26,9 @@ use crate::mail::unsubscribe::Unsubscribe;
 use crate::mail::ReplyKind;
 use crate::models::{
     Account, AccountId, Action, Approval, ApprovalState, Attachment, AttachmentDisposition,
-    AttachmentId, AuthKind, Draft, DraftId, Effect, Folder, FolderId, FolderRole, Message,
-    MessageId, MessageSummary, SendState, SenderState, SyncStatus, ThreadId, TransportSecurity,
+    AttachmentId, AuditEntry, AuthKind, Draft, DraftId, Effect, Folder, FolderId, FolderRole,
+    Message, MessageId, MessageSummary, SendState, SenderState, SyncStatus, ThreadId,
+    TransportSecurity,
 };
 use crate::ops::{AttachmentView, Change, DraftView, FolderView, MessageView, Op, Preview};
 
@@ -61,9 +62,12 @@ struct Lab {
     account: Account,
     folders: Vec<FolderView>,
     hits: Vec<SearchHit>,
+    /// What the daemon gives with a message of `hits`, besides its head.
+    contents: HashMap<MessageId, Contents>,
     approvals: Vec<Approval>,
     senders: Vec<Sender>,
     drafts: Vec<DraftView>,
+    activity: Vec<AuditEntry>,
     /// Requests that were not answered.
     calls: Vec<Call>,
 }
@@ -108,9 +112,11 @@ impl Lab {
             account,
             folders,
             hits,
+            contents: HashMap::new(),
             approvals: Vec::new(),
             senders: Vec::new(),
             drafts: Vec::new(),
+            activity: Vec::new(),
             calls: Vec::new(),
         };
         lab.app.connected();
@@ -167,7 +173,8 @@ impl Lab {
             Op::ApprovalList { .. } => json(&self.approvals),
             Op::SenderList { .. } => json(&self.senders),
             Op::DraftList { .. } => json(&self.drafts),
-            Op::RuleList {} | Op::AuditList { .. } => Some(json!([])),
+            Op::RuleList {} => Some(json!([])),
+            Op::AuditList { .. } => json(&self.activity),
             Op::MessageSearch { limit, offset, .. }
             | Op::ConversationList { limit, offset, .. } => {
                 let page = self.hits.iter().skip(*offset as usize);
@@ -178,7 +185,7 @@ impl Lab {
                     .hits
                     .iter()
                     .filter(|hit| hit.message.thread_id == Some(*id))
-                    .map(message_view)
+                    .map(|hit| message_view(hit, self.contents.get(&hit.message.id)))
                     .collect();
                 thread.reverse();
                 json(thread)
@@ -238,6 +245,22 @@ impl Lab {
         assert!(screen.contains(text), "{text:?} is not in\n{screen}");
     }
 
+    /// Checks that a row shows `value` after `label` and spaces, so that the
+    /// width of a column does not matter.
+    #[track_caller]
+    fn sees_row(&mut self, label: &str, value: &str) {
+        let screen = self.screen();
+        let is_row = |row: &str| {
+            row.match_indices(label)
+                .any(|(start, _)| row[start + label.len()..].trim_start().starts_with(value))
+        };
+        let has_row = screen.lines().any(is_row);
+        assert!(
+            has_row,
+            "no row shows {label:?} then {value:?} in\n{screen}"
+        );
+    }
+
     #[track_caller]
     fn change(&mut self) -> Change {
         match self.pop() {
@@ -280,18 +303,26 @@ pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64)
     }
 }
 
-fn message_view(hit: &SearchHit) -> MessageView {
+/// The files and the number of links of a message.
+#[derive(Clone, Default)]
+struct Contents {
+    attachments: Vec<Attachment>,
+    link_count: usize,
+}
+
+fn message_view(hit: &SearchHit, contents: Option<&Contents>) -> MessageView {
     let subject = hit.message.subject.clone().unwrap_or_default();
+    let contents = contents.cloned().unwrap_or_default();
     MessageView {
         message: Message {
             head: hit.message.clone(),
             text_body: Some(format!("body {subject}\n> quoted")),
         },
         is_cut: false,
-        attachments: Vec::new(),
-        link_count: 0,
-        is_new_sender: false,
-        sender_warning: None,
+        attachments: contents.attachments,
+        link_count: contents.link_count,
+        is_new_sender: hit.is_new_sender,
+        sender_warning: hit.sender_warning.clone(),
     }
 }
 
@@ -350,7 +381,7 @@ pub(super) fn draft(account: AccountId, to: &str) -> DraftView {
 fn test_list_shows_mail_and_reader_opens_it() {
     let mut lab = Lab::new(&["One", "Two"]);
     lab.sees("From One");
-    lab.sees("Two  snippet Two");
+    lab.sees_row("Two", "snippet Two");
     lab.press("j");
     lab.key(KeyCode::Enter);
     lab.sees("body Two");
@@ -564,10 +595,10 @@ fn test_new_request_does_not_move_the_cursor_to_another_request() {
     let mut lab = Lab::new(&[]);
     lab.approvals = vec![approval("codex", "First"), approval("codex", "Second")];
     lab.press("Aj");
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
     lab.approvals.insert(0, approval("codex", "Third"));
     lab.event(Topic::ApprovalRequested, Value::Null);
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
 }
 
 #[test]
@@ -578,7 +609,7 @@ fn test_cursor_leaves_a_decided_request_when_a_new_one_waits() {
     lab.approvals[0].state = ApprovalState::Done;
     lab.approvals.push(approval("codex", "Second"));
     lab.event(Topic::ApprovalRequested, Value::Null);
-    lab.sees("Subject  Second");
+    lab.sees_row("Subject", "Second");
 }
 
 #[test]
@@ -648,7 +679,7 @@ fn test_message_is_sent_only_after_the_question() {
     let mut lab = Lab::new(&[]);
     lab.press("cann@example.com");
     lab.key(KeyCode::Enter);
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
     lab.control('x');
     let view = lab.reply_draft("ann@example.com");
     for text in [
@@ -818,7 +849,7 @@ fn test_message_can_be_stopped_and_opens_again() {
     assert!(matches!(lab.calls.last().unwrap().op, Op::DraftGet { id } if id == view.draft.id));
     lab.reply(Ok(serde_json::to_value(&view).unwrap()));
     lab.sees("It was not sent. Here is the draft");
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
 
     lab.event(Topic::SendHeld, hold);
     lab.sees("ctrl-z stops it");
@@ -968,7 +999,7 @@ fn test_late_answer_does_not_replace_what_the_person_does_now() {
     lab.press("cann@example.com");
     let answer = lab.read(&late.op).unwrap();
     lab.app.on_answer(late.then, Ok(answer));
-    lab.sees("To       ann@example.com");
+    lab.sees_row("To", "ann@example.com");
     lab.key(KeyCode::Esc);
     lab.reply_draft("ann@example.com");
 
@@ -1084,7 +1115,14 @@ fn test_rule_allows_what_the_request_needs() {
     lab.sees("It is for later requests");
     lab.press("ja");
     lab.sees("allow send to ann@example.com,bob@example.com,hidden@example.com by");
-    lab.sees("│ codex ");
+    lab.key(KeyCode::Enter);
+    let Some(Op::RuleCreate { rule }) = lab.pop() else {
+        panic!("expected a rule");
+    };
+    let addresses = "ann@example.com,bob@example.com,hidden@example.com";
+    assert_eq!(rule.addresses.as_deref(), Some(addresses));
+    assert_eq!(rule.agent.as_deref(), Some("codex"));
+    assert_eq!((rule.action, rule.effect), (Action::Send, Effect::Allow));
 }
 
 #[test]
@@ -1184,15 +1222,14 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.hits[0].message.account_id = other.id;
     lab.key(KeyCode::Enter);
     lab.press("c");
-    lab.sees("From     other@example.com");
+    lab.sees_row("From", "other@example.com");
 }
 
-/// One open message with these files.
-fn with_files(names: &[&str]) -> Lab {
+/// One open message with these files and this number of links.
+fn with_contents(names: &[&str], link_count: usize) -> Lab {
     let mut lab = Lab::new(&["One"]);
-    lab.key(KeyCode::Enter);
     let message_id = lab.hits[0].message.id;
-    let files = names.iter().map(|name| Attachment {
+    let attachments = names.iter().map(|name| Attachment {
         id: AttachmentId::new(),
         message_id,
         filename: (*name).into(),
@@ -1203,18 +1240,29 @@ fn with_files(names: &[&str]) -> Lab {
         storage_path: format!("/x/{name}"),
         created_at: Utc::now(),
     });
-    lab.app.reader.as_mut().unwrap().messages[0].attachments = files.collect();
+    let contents = Contents {
+        attachments: attachments.collect(),
+        link_count,
+    };
+    lab.contents.insert(message_id, contents);
+    lab.key(KeyCode::Enter);
     lab
 }
 
-/// Answer the request for a file of the open message.
+/// One open message with these files.
+fn with_files(names: &[&str]) -> Lab {
+    with_contents(names, 0)
+}
+
+/// Answer the request for a file of a message.
 fn reply_file(lab: &mut Lab, text: Option<&str>) {
     let Some(Op::AttachmentGet { id }) = lab.calls.last().map(|call| call.op.clone()) else {
         panic!("no file is wanted");
     };
-    let mut files = lab.app.reader.as_ref().unwrap().messages[0]
-        .attachments
-        .iter();
+    let mut files = lab
+        .contents
+        .values()
+        .flat_map(|contents| &contents.attachments);
     let view = AttachmentView {
         attachment: files.find(|file| file.id == id).unwrap().clone(),
         text: text.map(str::to_string),
@@ -1226,15 +1274,14 @@ fn reply_file(lab: &mut Lab, text: Option<&str>) {
 #[test]
 fn test_head_of_a_message_names_its_files_and_links() {
     let mut lab = with_files(&["a.txt"]);
-    lab.sees("Files  a.txt (5 B)  see it: o");
+    lab.sees_row("Files", "a.txt (5 B)  see it: o");
     assert!(!lab.screen().contains("Links"));
     let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut lab = with_files(&names);
-    lab.app.reader.as_mut().unwrap().messages[0].link_count = 3;
+    let mut lab = with_contents(&names, 3);
     lab.sees("5.txt (5 B)");
     lab.sees("and 2 more  see them: o  save all: S");
-    lab.sees("Links  3  open: l");
+    lab.sees_row("Links", "3  open: l");
     assert!(!lab.screen().contains("6.txt"));
 }
 
@@ -1245,12 +1292,12 @@ fn test_files_of_a_message_are_seen_one_after_the_other() {
     lab.sees("b.txt");
     lab.key(KeyCode::Enter);
     reply_file(&mut lab, Some("first text"));
-    lab.sees("1 of 2  a.txt");
+    lab.sees_row("1 of 2", "a.txt");
     lab.press("p");
     lab.sees("There is no other file");
     lab.press("n");
     reply_file(&mut lab, Some("second text"));
-    lab.sees("2 of 2  b.txt");
+    lab.sees_row("2 of 2", "b.txt");
     lab.sees("second text");
     lab.press("n");
     assert!(lab.calls.is_empty());
@@ -1326,8 +1373,7 @@ fn link(text: &str, url: &str, named_host: Option<&str>) -> Link {
 
 /// One open message whose links were asked for.
 fn with_links(links: &[Link]) -> Lab {
-    let mut lab = with_files(&[]);
-    lab.app.reader.as_mut().unwrap().messages[0].link_count = links.len();
+    let mut lab = with_contents(&[], links.len());
     lab.press("l");
     lab.reply(Ok(serde_json::to_value(links).unwrap()));
     lab
@@ -1353,9 +1399,8 @@ fn test_link_opens_only_after_its_address_was_shown() {
 
 #[test]
 fn test_mail_link_starts_a_message_and_no_link_says_so() {
-    let lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
-    let composer = lab.app.composer.as_ref().unwrap();
-    assert_eq!(composer.line(Field::To).text(), "help@a.example");
+    let mut lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
+    lab.sees_row("To", "help@a.example");
     let mut lab = with_files(&[]);
     lab.press("l");
     lab.sees("This message has no links");
@@ -1366,21 +1411,21 @@ fn test_mail_link_starts_a_message_and_no_link_says_so() {
 fn test_false_sender_is_marked_in_the_list_the_message_and_the_senders() {
     let mut lab = Lab::new(&["Invoice"]);
     let text = "paypa1.com looks like paypal.com, which you know";
-    lab.app.mail.rows.items[0].hits[0].sender_warning = Some(text.into());
-    lab.sees("[check] Invoice");
-    let mut lab = with_files(&[]);
-    let view = &mut lab.app.reader.as_mut().unwrap().messages[0];
-    view.is_new_sender = true;
-    view.sender_warning = Some(text.into());
-    lab.sees("! This can be a false sender: paypa1.com looks like paypal.com");
-    lab.app.senders.items = vec![Sender {
+    let hit = &mut lab.hits[0];
+    hit.message.from_addr = "service@paypa1.com".into();
+    hit.is_new_sender = true;
+    hit.sender_warning = Some(text.into());
+    lab.senders = vec![Sender {
         address: "service@paypa1.com".into(),
         subject: Some("Invoice".into()),
         state: SenderState::New,
         warning: Some(text.into()),
         since: Utc::now(),
     }];
-    lab.senders = lab.app.senders.items.clone();
+    lab.event(Topic::MailNew, Value::Null);
+    lab.sees("[check] Invoice");
+    lab.key(KeyCode::Enter);
+    lab.sees("! This can be a false sender: paypa1.com looks like paypal.com");
     lab.press("gnew");
     lab.key(KeyCode::Enter);
     lab.sees("service@paypa1.com");
@@ -1464,14 +1509,15 @@ fn test_request_to_unsubscribe_shows_the_target_and_gets_no_rule() {
 
 #[test]
 fn test_mail_with_a_person_is_hidden_after_the_rule_was_shown() {
-    let mut lab = with_files(&[]);
     for (from, to) in [
         ("ann@example.com", "me@example.com"),
         ("ME@example.com", "ann@example.com"),
     ] {
-        let head = &mut lab.app.reader.as_mut().unwrap().messages[0].message.head;
+        let mut lab = Lab::new(&["One"]);
+        let head = &mut lab.hits[0].message;
         head.from_addr = from.into();
         head.to_addrs = vec![to.to_string()].into();
+        lab.key(KeyCode::Enter);
         lab.press("h");
         lab.sees("deny read with ann@example.com");
         lab.key(KeyCode::Enter);
@@ -1495,28 +1541,24 @@ fn test_dropped_files_are_attached_and_one_can_be_removed() {
     lab.press("c");
     lab.app.on_paste(&format!("{root}/a.txt '{root}/b c.txt'"));
     lab.sees("Attached: a.txt, b c.txt. Remove: ctrl-r");
+    lab.sees_row("Files", "2: a.txt, b c.txt");
     lab.app.on_paste("ann@example.com");
-    let files = |lab: &Lab| {
-        let composer = lab.app.composer.as_ref().unwrap();
-        let files = composer.files.iter();
-        files.map(|file| file.name.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(files(&lab), names);
+    lab.sees_row("To", "ann@example.com");
     lab.control('r');
     lab.sees("Remove a file");
     lab.key(KeyCode::Enter);
-    assert_eq!(files(&lab), ["b c.txt"]);
+    // The end of the row: no other file follows.
+    lab.sees_row("Files", "b c.txt  ");
+    // The last file goes without a question, and then there is none.
     lab.control('r');
-    assert!(files(&lab).is_empty());
     lab.control('r');
     lab.sees("This message has no files");
 
     lab.control('a');
     lab.app.on_paste(&format!("{root}/b\\ c.txt"));
     lab.key(KeyCode::Enter);
-    assert_eq!(files(&lab), ["b c.txt"]);
-    let to = lab.app.composer.as_ref().unwrap().line(Field::To);
-    assert_eq!(to.text(), "ann@example.com");
+    lab.sees_row("Files", "b c.txt  ");
+    lab.sees_row("To", "ann@example.com");
 }
 
 #[test]
@@ -1537,18 +1579,22 @@ fn test_file_is_saved_elsewhere_after_a_failure_and_its_end_is_visible() {
 
 #[test]
 fn test_open_activity_page_shows_new_changes() {
+    let entry = |what: &str| AuditEntry {
+        id: Uuid::new_v4(),
+        actor: "agent:codex".into(),
+        action: "message.change".into(),
+        target: None,
+        details: json!({"what": what}),
+        created_at: Utc::now(),
+    };
     let mut lab = Lab::new(&[]);
+    lab.activity = vec![entry("move to the archive: Plan")];
     lab.press("gactivity");
     lab.key(KeyCode::Enter);
-    lab.app.on_event(&Event {
-        topic: Topic::MailUpdated,
-        data: Value::Null,
-    });
-    lab.app.now += Duration::from_secs(1);
-    lab.app.on_tick();
-    let calls = &lab.app.calls;
-    let is_activity = |call: &Call| matches!(call.op, Op::AuditList { .. });
-    assert!(calls.iter().any(is_activity));
+    lab.sees("move to the archive: Plan");
+    lab.activity.insert(0, entry("mark as unread: Plan"));
+    lab.event(Topic::MailUpdated, Value::Null);
+    lab.sees("mark as unread: Plan");
 }
 
 #[test]

@@ -235,7 +235,7 @@ pub async fn list_by_account(
     let q = concat!(
         "SELECT ",
         cols!("substr(text_body, 1, 1000) AS text_body"),
-        " FROM drafts WHERE account_id = ? ORDER BY updated_at DESC LIMIT 1000"
+        " FROM drafts WHERE account_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1000"
     );
     Ok(sqlx::query_as(q).bind(account_id).fetch_all(pool).await?)
 }
@@ -381,13 +381,21 @@ mod tests {
         let pool = test_pool().await;
         let account = test_account(&pool).await;
         let first = test_draft(&pool, account).await;
-        test_draft(&pool, account).await;
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let second = test_draft(&pool, account).await;
+        // One old time for both: then the newer draft is first, and an update
+        // gives a later time whatever the clock does.
+        sqlx::query("UPDATE drafts SET updated_at = '2000-01-01T00:00:00.000Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = || async {
+            let drafts = list_by_account(&pool, account).await.unwrap();
+            drafts.into_iter().map(|draft| draft.id).collect::<Vec<_>>()
+        };
+        assert_eq!(listed().await, [second.id, first.id]);
         update(&pool, first.id, &DraftContent::default(), "user")
             .await
             .unwrap();
-        let listed = list_by_account(&pool, account).await.unwrap();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, first.id);
+        assert_eq!(listed().await, [first.id, second.id]);
     }
 }

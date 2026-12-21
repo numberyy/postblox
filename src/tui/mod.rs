@@ -27,14 +27,11 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
-use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyEventKind,
-};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use futures::StreamExt;
 use image::RgbImage;
 use ratatui::backend::CrosstermBackend;
 use ratatui::DefaultTerminal;
@@ -167,7 +164,7 @@ impl Program {
 
     async fn show(&mut self) -> Result<(), TuiError> {
         let mut terminal = screen()?;
-        let mut input = EventStream::new();
+        let mut keys = Keys::start()?;
         let mut hang_up = signal(SignalKind::hangup())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -191,12 +188,12 @@ impl Program {
                     Errand::Open(what) => self.open_outside(&what),
                     Errand::ReadPicture(path) => self.wanted = Some(path),
                     Errand::Editor => {
-                        // Otherwise both programs read the keys.
-                        drop(input);
+                        // A key asks for the editor: the read that brought it
+                        // has ended, and the next one starts after the editor.
+                        debug_assert!(!keys.is_reading);
                         self.edit_text().await?;
-                        input = EventStream::new();
                         // Not `clear`: it asks the terminal where the cursor
-                        // is, and the streams of keys disturb the answer.
+                        // is and waits for the answer.
                         terminal = screen()?;
                         // Ctrl-c in the editor was not for this program.
                         interrupt = signal(SignalKind::interrupt())?;
@@ -227,16 +224,14 @@ impl Program {
             must_draw = true;
             let events = self.connection.as_mut().map(|(_, events)| events);
             tokio::select! {
-                key = input.next() => {
+                input = keys.next() => {
                     self.app.now = Instant::now();
-                    match key {
-                        Some(Ok(Input::Key(key))) if key.kind != KeyEventKind::Release => {
+                    match input? {
+                        Input::Key(key) if key.kind != KeyEventKind::Release => {
                             self.app.on_key(key);
                         }
-                        Some(Ok(Input::Paste(text))) => self.app.on_paste(&text),
-                        Some(Ok(_)) => {}
-                        Some(Err(error)) => return Err(error.into()),
-                        None => return Ok(()),
+                        Input::Paste(text) => self.app.on_paste(&text),
+                        _ => {}
                     }
                 }
                 () = ended(&mut hang_up, &mut terminate, &mut interrupt) => return Ok(()),
@@ -392,6 +387,51 @@ async fn ended(hang_up: &mut Signal, terminate: &mut Signal, interrupt: &mut Sig
         _ = hang_up.recv() => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
+    }
+}
+
+/// Reads the terminal on a thread of its own, one input for each ask. Thus
+/// no read runs while the editor has the terminal: two programs that read
+/// the keys share them. A read waits without end, so it is not a task of the
+/// runtime, which waits for its tasks when it ends.
+struct Keys {
+    asks: std::sync::mpsc::SyncSender<()>,
+    inputs: mpsc::Receiver<std::io::Result<Input>>,
+    /// An ask went out and its input has not come.
+    is_reading: bool,
+}
+
+impl Keys {
+    fn start() -> std::io::Result<Self> {
+        let (asks, asked) = std::sync::mpsc::sync_channel(1);
+        let (sender, inputs) = mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("keys".to_owned())
+            .spawn(move || {
+                while asked.recv().is_ok() {
+                    if sender.blocking_send(crossterm::event::read()).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            asks,
+            inputs,
+            is_reading: false,
+        })
+    }
+
+    /// The next input. When the wait stops early, the read goes on, and the
+    /// next call gets its input.
+    async fn next(&mut self) -> std::io::Result<Input> {
+        let ended = || std::io::Error::other("the reader of the terminal ended");
+        if !self.is_reading {
+            self.asks.send(()).map_err(|_| ended())?;
+            self.is_reading = true;
+        }
+        let input = self.inputs.recv().await.ok_or_else(ended)?;
+        self.is_reading = false;
+        input
     }
 }
 

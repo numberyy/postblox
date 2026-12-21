@@ -38,7 +38,9 @@ release.
   sends it.
 - The mail program tells the terminal that an agent waits for you (OSC 7501), so
   that the terminal can mark the tab or show a notification.
-- `postblox watch`, `postblox doctor`, `postblox stop`.
+- `postblox watch` prints each new message as JSON. It first says on standard
+  error that it waits.
+- `postblox doctor`, `postblox stop`.
 - Each release has the program for Linux (x86_64 and ARM) and macOS (Apple
   and Intel), and both crates are on crates.io.
 - `just test-mail-server`: tests against Dovecot and a small SMTP server.
@@ -61,6 +63,8 @@ release.
 
 ### Fixed
 
+- The first key after the editor of the mail program did nothing until one more
+  key came.
 - Reading mail into postblox marked it as read on the server.
 - Tools that answer with a list failed in Claude Code.
 - A search result could open another message, and the reply went to its sender.
