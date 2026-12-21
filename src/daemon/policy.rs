@@ -51,27 +51,53 @@ pub(super) fn decide(
         .unwrap_or_else(|| effect(None))
 }
 
+/// A rule that hides mail, with its parts in lowercase, so that a search
+/// does not change them again for each message.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Hiding {
+    account_id: Option<AccountId>,
+    /// Address patterns.
+    pub(super) addresses: Option<Vec<String>>,
+    /// A part of the subject.
+    pub(super) subject: Option<String>,
+}
+
 /// The rules that hide mail from an agent.
-pub(super) fn hiding(mut rules: Vec<Rule>, agent: &str) -> Vec<Rule> {
-    rules.retain(|rule| {
+pub(super) fn hiding(rules: Vec<Rule>, agent: &str) -> Vec<Hiding> {
+    let hides = |rule: &Rule| {
         (rule.action, rule.effect) == (Action::Read, Effect::Deny) && is_for(rule, agent)
-    });
+    };
+    let patterns = |list: String| {
+        list.split(',')
+            .map(|one| one.trim().to_lowercase())
+            .collect()
+    };
     rules
+        .into_iter()
+        .filter(hides)
+        .map(|rule| Hiding {
+            account_id: rule.account_id,
+            addresses: rule.addresses.map(patterns),
+            subject: rule.subject.map(|part| part.trim().to_lowercase()),
+        })
+        .collect()
 }
 
 /// Whether one of these rules hides mail with these people and this subject.
 /// Without both, it is about the account as a whole.
 pub(super) fn is_hidden(
-    rules: &[Rule],
+    rules: &[Hiding],
     account: AccountId,
     people: &[&str],
     subject: Option<&str>,
 ) -> bool {
-    let has_people = |patterns: &String| people.iter().any(|one| matches_one(patterns, one));
-    let has_subject = |part: &String| {
-        let subject = subject.map(str::to_lowercase);
-        subject.is_some_and(|subject| subject.contains(&part.trim().to_lowercase()))
+    let people: Vec<String> = people.iter().map(|one| one.to_lowercase()).collect();
+    let subject = subject.map(str::to_lowercase);
+    let has_people = |patterns: &Vec<String>| {
+        let fits = |pattern: &String| people.iter().any(|one| is_like(pattern, one));
+        patterns.iter().any(fits)
     };
+    let has_subject = |part: &String| subject.as_ref().is_some_and(|text| text.contains(part));
     rules.iter().any(|rule| {
         rule.account_id.is_none_or(|id| id == account)
             && rule.addresses.as_ref().is_none_or(has_people)
@@ -101,8 +127,11 @@ fn matches_one(patterns: &str, address: &str) -> bool {
 
 /// Compare an address with a pattern. `*` stands for any text.
 fn matches(pattern: &str, address: &str) -> bool {
-    let pattern = pattern.trim().to_lowercase();
-    let address = address.to_lowercase();
+    is_like(&pattern.trim().to_lowercase(), &address.to_lowercase())
+}
+
+/// [`matches()`] for a pattern and an address that are already in lowercase.
+fn is_like(pattern: &str, address: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = address.strip_prefix(first) else {
@@ -239,15 +268,40 @@ mod tests {
             account_id: Some(mine),
             ..hide(None, None, None)
         };
-        assert!(is_hidden(std::slice::from_ref(&account), mine, &[], None));
-        assert!(!is_hidden(&[account], other, &[], None));
+        let account = hiding(vec![account], "codex");
+        assert!(is_hidden(&account, mine, &[], None));
+        assert!(!is_hidden(&account, other, &[], None));
         for part in [bank, subject] {
-            assert!(!is_hidden(std::slice::from_ref(&part), mine, &[], None));
+            let rules = hiding(vec![part.clone()], "codex");
+            assert!(!is_hidden(&rules, mine, &[], None));
             let effect = decide(&[part], "codex", Action::Read, mine, &[]);
             assert_eq!(effect, Effect::Allow);
         }
         let allowed = rule(Action::Read, Effect::Allow);
         assert!(hiding(vec![allowed], "codex").is_empty());
+    }
+
+    #[test]
+    fn test_hiding_keeps_trimmed_parts_in_lowercase() {
+        let account = AccountId::new();
+        let rule = Rule {
+            account_id: Some(account),
+            addresses: Some(" Boss@Example.COM ,*@BANK.example,,".into()),
+            subject: Some(" GEHÄLTER Σ ".into()),
+            ..rule(Action::Read, Effect::Deny)
+        };
+        let expected = Hiding {
+            account_id: Some(account),
+            addresses: Some(strings(&["boss@example.com", "*@bank.example", "", ""])),
+            subject: Some("gehälter σ".into()),
+        };
+        assert_eq!(hiding(vec![rule.clone()], "codex"), [expected]);
+        let rules = hiding(vec![rule], "codex");
+        let hidden = |people: &[&str], subject| is_hidden(&rules, account, people, Some(subject));
+        assert!(hidden(&["BOSS@example.com"], "Gehälter Σ"));
+        assert!(hidden(&["it@Bank.Example"], "RE: GEHÄLTER Σ"));
+        assert!(!hidden(&["boss@example.com"], "Gehälter"));
+        assert!(!hidden(&[], "Gehälter Σ"));
     }
 
     #[test]

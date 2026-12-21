@@ -1,16 +1,17 @@
 //! The mail that a caller can see. What a rule hides from an agent does not
 //! exist for it.
 
-use super::{actor, policy, Daemon};
+use super::policy::{self, Hiding};
+use super::{actor, Daemon};
 use crate::db::{self, search::Outline};
 use crate::ipc::{Caller, RpcError};
-use crate::models::{Account, AccountId, AddressList, Draft, MessageSummary, Rule};
+use crate::models::{Account, AccountId, AddressList, Draft, MessageSummary};
 
 pub(super) struct Sight {
     /// Accounts that the caller can see.
     pub(super) accounts: Vec<Account>,
     /// What hides mail from the caller. Empty for the person.
-    rules: Vec<Rule>,
+    rules: Vec<Hiding>,
     /// Name of the caller in the drafts that it wrote.
     actor: String,
 }
@@ -108,7 +109,7 @@ impl Sight {
 
     /// Whether mail is hidden inside the accounts that the caller sees.
     pub(super) fn has_gaps(&self) -> bool {
-        let is_for_a_part = |rule: &Rule| rule.addresses.is_some() || rule.subject.is_some();
+        let is_for_a_part = |rule: &Hiding| rule.addresses.is_some() || rule.subject.is_some();
         self.rules.iter().any(is_for_a_part)
     }
 }
@@ -119,6 +120,7 @@ mod tests {
     use crate::db::messages::NewMessage;
     use crate::db::{test_account, test_pool};
     use crate::ipc::ErrorCode;
+    use crate::models::Rule;
 
     async fn sight(accounts: usize) -> Sight {
         let pool = test_pool().await;
@@ -132,8 +134,12 @@ mod tests {
         }
     }
 
-    fn hiding(account: Option<AccountId>, addresses: Option<&str>, subject: Option<&str>) -> Rule {
-        Rule {
+    fn hiding(
+        account: Option<AccountId>,
+        addresses: Option<&str>,
+        subject: Option<&str>,
+    ) -> Hiding {
+        let rule = Rule {
             id: uuid::Uuid::new_v4(),
             agent: None,
             account_id: account,
@@ -142,7 +148,8 @@ mod tests {
             addresses: addresses.map(Into::into),
             subject: subject.map(Into::into),
             created_at: chrono::Utc::now(),
-        }
+        };
+        policy::hiding(vec![rule], "agent").remove(0)
     }
 
     #[tokio::test]
