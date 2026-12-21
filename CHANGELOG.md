@@ -61,6 +61,8 @@ release.
 - A conversation is found by `Message-ID`, not by subject.
 - A search of an agent from which a rule hides much of the mail takes about half
   the time.
+- The list of conversations takes about a third less time. It reads an index,
+  not each message with its text.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

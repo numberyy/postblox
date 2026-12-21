@@ -313,6 +313,30 @@ macro_rules! hit_cols {
     };
 }
 
+/// The messages of a page of conversations. The page reads only the index
+/// idx_messages_folder_conversation (migration 0007), which has all the
+/// columns that it uses. The plus sign turns off the index of folders, which
+/// would read all mail of the folder instead of the mail of these
+/// conversations.
+const CONVERSATIONS: &str = concat!(
+    "WITH places AS ( \
+       SELECT id FROM folders WHERE id = ?1 OR (?1 IS NULL AND role = 'inbox')), \
+     page AS ( \
+       SELECT ifnull(thread_id, id) AS conversation, max(internal_date) AS newest \
+       FROM messages WHERE folder_id IN places \
+       GROUP BY conversation ORDER BY newest DESC, conversation LIMIT ?2 OFFSET ?3) \
+     SELECT * FROM (SELECT ",
+    hit_cols!(),
+    ", row_number() OVER ( \
+         PARTITION BY ifnull(m.thread_id, m.id) \
+         ORDER BY m.internal_date DESC, m.uid DESC) AS position \
+       FROM messages m JOIN folders f ON f.id = m.folder_id \
+       WHERE +m.folder_id IN places \
+       AND (m.thread_id IN (SELECT conversation FROM page) \
+         OR m.id IN (SELECT conversation FROM page))) \
+     WHERE position <= 100 ORDER BY internal_date DESC, uid DESC"
+);
+
 /// List the messages of the newest conversations in a folder, or in the
 /// inboxes of all accounts, newest first. `limit` and `offset` count
 /// conversations. Of a very long one, only the newest 100 messages are here.
@@ -326,27 +350,7 @@ pub async fn conversations(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<SearchHit>, DbError> {
-    // The plus sign turns off the index of folders, which would read all mail
-    // of the folder instead of the mail of these conversations.
-    let q = concat!(
-        "WITH places AS ( \
-           SELECT id FROM folders WHERE id = ?1 OR (?1 IS NULL AND role = 'inbox')), \
-         page AS ( \
-           SELECT ifnull(thread_id, id) AS conversation, max(internal_date) AS newest \
-           FROM messages WHERE folder_id IN places \
-           GROUP BY conversation ORDER BY newest DESC, conversation LIMIT ?2 OFFSET ?3) \
-         SELECT * FROM (SELECT ",
-        hit_cols!(),
-        ", row_number() OVER ( \
-             PARTITION BY ifnull(m.thread_id, m.id) \
-             ORDER BY m.internal_date DESC, m.uid DESC) AS position \
-           FROM messages m JOIN folders f ON f.id = m.folder_id \
-           WHERE +m.folder_id IN places \
-           AND (m.thread_id IN (SELECT conversation FROM page) \
-             OR m.id IN (SELECT conversation FROM page))) \
-         WHERE position <= 100 ORDER BY internal_date DESC, uid DESC"
-    );
-    Ok(sqlx::query_as(q)
+    Ok(sqlx::query_as(CONVERSATIONS)
         .bind(folder)
         .bind(limit.clamp(1, MAX_LIMIT))
         .bind(offset.max(0))
@@ -801,6 +805,16 @@ mod tests {
         assert!(list(None, 2, 3).await.is_empty());
         assert_eq!(list(Some(archive), 9, 0).await, ["archived"]);
         assert!(list(Some(FolderId::new()), 9, 0).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_conversations_page_reads_only_the_conversation_index() {
+        let pool = test_pool().await;
+        let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {CONVERSATIONS}"));
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(explain).fetch_all(&pool).await.unwrap();
+        let index = "COVERING INDEX idx_messages_folder_conversation";
+        assert!(plan.iter().any(|row| row.3.contains(index)), "{plan:#?}");
     }
 
     #[tokio::test]
