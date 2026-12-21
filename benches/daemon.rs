@@ -1,7 +1,9 @@
 //! Times of the requests that a person or an agent waits for, with 20,000
-//! messages in the database, and the time of a first sync. Run it with
-//! `just bench`.
+//! messages in the database, and times of the sync: a first sync, a new
+//! message, a change of many flags, and the wait of other changes of the
+//! database during a sync of big files. Run it with `just bench`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,7 @@ use postblox::one_click::OneClickClient;
 use postblox::ops::{Op, Role};
 use postblox::secrets::file::FileSecretStore;
 use postblox::smtp::LiveSubmitter;
-use postblox::sync::{Command, CredentialSource, SyncConfig, SyncError, SyncManager};
+use postblox::sync::{Command, CredentialSource, FolderReport, SyncConfig, SyncError, SyncManager};
 use serde_json::Value;
 use sqlx::SqlitePool;
 
@@ -365,34 +367,141 @@ impl CredentialSource for Password {
     }
 }
 
+/// An empty database with one account of a fake server.
+struct Local {
+    pool: SqlitePool,
+    sync: SyncManager,
+    account: AccountId,
+    directory: tempfile::TempDir,
+}
+
+impl Local {
+    async fn new(server: &FakeServer) -> anyhow::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let pool = db::connect(&directory.path().join("x.db")).await?;
+        let account = db::accounts::create(&pool, &account()).await?.id;
+        let connector = Arc::new(server.clone());
+        let config = SyncConfig::default();
+        let sync = SyncManager::new(
+            pool.clone(),
+            Hub::new(),
+            connector,
+            Arc::new(Password),
+            config,
+        );
+        Ok(Self {
+            pool,
+            sync,
+            account,
+            directory,
+        })
+    }
+
+    /// A database that has all mail of `server`.
+    async fn synced(server: &FakeServer) -> anyhow::Result<Self> {
+        let local = Self::new(server).await?;
+        local.sync.start(local.account).await;
+        local.sync().await?;
+        Ok(local)
+    }
+
+    /// Compare every folder with the server, and wait until that is done.
+    async fn sync(&self) -> anyhow::Result<FolderReport> {
+        let sync = |reply| Command::Sync { reply };
+        Ok(self.sync.request(self.account, sync).await?)
+    }
+}
+
 /// Time from the start of the account until all its mail is in an empty
 /// database.
 async fn first_sync(server: &FakeServer) -> anyhow::Result<Duration> {
-    let directory = tempfile::tempdir()?;
-    let pool = db::connect(&directory.path().join("x.db")).await?;
-    let account = db::accounts::create(&pool, &account()).await?.id;
-    let connector = Arc::new(server.clone());
-    let config = SyncConfig::default();
-    let sync = SyncManager::new(pool, Hub::new(), connector, Arc::new(Password), config);
+    let local = Local::new(server).await?;
     let started = Instant::now();
-    sync.start(account).await;
-    let report = sync
-        .request(account, |reply| Command::Sync { reply })
-        .await?;
+    local.sync.start(local.account).await;
+    let report = local.sync().await?;
     let time = started.elapsed();
-    sync.stop_all().await;
+    local.sync.stop_all().await;
     anyhow::ensure!(report.added == u64::from(SYNC_MESSAGES), "{report:?}");
     Ok(time)
 }
 
-fn bench_first_sync(c: &mut Criterion) {
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+/// A server with the mail of a first sync.
+fn sync_server() -> FakeServer {
     let server = FakeServer::new();
     server.change(|state| {
         for index in 0..SYNC_MESSAGES {
             state.deliver_at("INBOX", sync_mail(index), sync_date(index));
         }
     });
+    server
+}
+
+/// Size of each file of [`mail_with_file`].
+const FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Messages of [`mail_with_file`] on the server.
+const FILE_MESSAGES: u32 = 10;
+
+fn mail_with_file(index: u32) -> String {
+    use base64::Engine;
+
+    let data = vec![index as u8; FILE_BYTES];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).expect("base64 is ASCII"))
+        .collect();
+    format!(
+        "Message-ID: <file{index}@example.com>\r\nFrom: Ann <ann@example.com>\r\n\
+         To: me@example.com\r\nSubject: File {index}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+         Content-Type: text/plain\r\n\r\nThe file.\r\n--b\r\n\
+         Content-Type: application/octet-stream; name=\"f{index}.bin\"\r\n\
+         Content-Disposition: attachment; filename=\"f{index}.bin\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+        lines.join("\r\n")
+    )
+}
+
+/// The longest time that another change of the database waits during a
+/// first sync of mail with files. The other change has its own thread and
+/// connection, so that only the lock of the database delays it.
+async fn longest_wait_of_a_writer(server: &FakeServer) -> anyhow::Result<Duration> {
+    let local = Local::new(server).await?;
+    let path = local.directory.path().join("x.db");
+    let is_done = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let is_done = is_done.clone();
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let pool = db::connect(&path).await?;
+                let mut longest = Duration::ZERO;
+                while !is_done.load(Ordering::SeqCst) {
+                    let started = Instant::now();
+                    db::write(&pool).await?.commit().await?;
+                    longest = longest.max(started.elapsed());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok::<_, anyhow::Error>(longest)
+            })
+        }
+    });
+    local.sync.start(local.account).await;
+    let report = local.sync().await?;
+    is_done.store(true, Ordering::SeqCst);
+    let longest = writer.join().expect("the writer ends")?;
+    local.sync.stop_all().await;
+    anyhow::ensure!(report.added == u64::from(FILE_MESSAGES), "{report:?}");
+    Ok(longest)
+}
+
+fn bench_sync(c: &mut Criterion) {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let server = sync_server();
     let mut group = c.benchmark_group("first sync");
     group
         .sample_size(10)
@@ -410,11 +519,93 @@ fn bench_first_sync(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    let with_files = FakeServer::new();
+    with_files.change(|state| {
+        for index in 0..FILE_MESSAGES {
+            state.deliver("INBOX", mail_with_file(index));
+        }
+    });
+    let mut group = c.benchmark_group("sync");
+    group.sample_size(10).sampling_mode(SamplingMode::Flat);
+    group.bench_function("longest wait of a writer during a sync of big files", |b| {
+        b.iter_custom(|iterations| {
+            runtime.block_on(async {
+                let mut time = Duration::ZERO;
+                for _ in 0..iterations {
+                    let wait = longest_wait_of_a_writer(&with_files).await;
+                    time += wait.expect("a sync with files");
+                }
+                time
+            })
+        });
+    });
+
+    // Its own server, because the cases change the mail.
+    let server = sync_server();
+    let local = runtime
+        .block_on(Local::synced(&server))
+        .expect("a synced database");
+    group.bench_function("one new message in 5,000", |b| {
+        b.iter_custom(|iterations| {
+            runtime.block_on(async {
+                let mut time = Duration::ZERO;
+                for _ in 0..iterations {
+                    let uid = server.state().deliver("INBOX", sync_mail(0));
+                    let started = Instant::now();
+                    let report = local.sync().await.expect("a sync");
+                    time += started.elapsed();
+                    assert_eq!(report.added, 1, "{report:?}");
+                    // The folder keeps its size.
+                    server.state().remove("INBOX", uid);
+                    local.sync().await.expect("a sync");
+                }
+                time
+            })
+        });
+    });
+    let ids = runtime
+        .block_on(db::messages::ids_of_account(&local.pool, local.account))
+        .expect("the messages");
+    let ids = ids[..500].to_vec();
+    group.bench_function("mark 500 of 5,000 read", |b| {
+        let mut is_read = false;
+        b.iter_custom(|iterations| {
+            runtime.block_on(async {
+                let mut time = Duration::ZERO;
+                for _ in 0..iterations {
+                    let (add, remove) = match is_read {
+                        false => (vec!["\\Seen".to_string()], vec![]),
+                        true => (vec![], vec!["\\Seen".to_string()]),
+                    };
+                    is_read = !is_read;
+                    let ids = ids.clone();
+                    let started = Instant::now();
+                    let mark = |reply| Command::SetFlags {
+                        ids,
+                        add,
+                        remove,
+                        reply,
+                    };
+                    local
+                        .sync
+                        .request(local.account, mark)
+                        .await
+                        .expect("flags");
+                    time += started.elapsed();
+                    // The comparison of the inbox after the change is not part of it.
+                    local.sync().await.expect("a sync");
+                }
+                time
+            })
+        });
+    });
+    group.finish();
 }
 
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(20);
-    targets = bench_requests, bench_first_sync
+    targets = bench_requests, bench_sync
 }
 criterion_main!(benches);
