@@ -117,6 +117,58 @@ pub(crate) async fn test_pool() -> SqlitePool {
     pool
 }
 
+/// Counts the commands that this thread sends to the threads of SQLite
+/// connections while it lives: statements, `BEGIN`, `COMMIT` and the checks
+/// of the pool. Each one is a round trip. Only for tests on a runtime with
+/// one thread, where every task of the test runs on this thread.
+#[cfg(test)]
+pub(crate) struct Statements {
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    _span: tracing::span::EnteredSpan,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+#[cfg(test)]
+impl Statements {
+    pub(crate) fn count() -> Self {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let count = std::sync::Arc::default();
+        let layer = StatementLayer {
+            count: std::sync::Arc::clone(&count),
+            thread: std::thread::current().id(),
+        };
+        let subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        Self {
+            count,
+            _span: tracing::info_span!("statements").entered(),
+            _subscriber: subscriber,
+        }
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+struct StatementLayer {
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: std::thread::ThreadId,
+}
+
+#[cfg(test)]
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementLayer {
+    fn on_enter(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+        // The thread of a connection enters the span of the caller for each
+        // command. Nothing else enters it on another thread.
+        if std::thread::current().id() != self.thread {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// An account for tests that need a row to refer to.
 #[cfg(test)]
 pub(crate) async fn test_account(pool: &SqlitePool) -> crate::models::AccountId {
@@ -321,6 +373,27 @@ mod tests {
         let integrity =
             "INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)";
         sqlx::query(integrity).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_statements_count_each_round_trip_of_this_thread() {
+        let pool = test_pool().await;
+        let statements = Statements::count();
+        let mut tx = write(&pool).await.unwrap();
+        let begun = statements.get();
+        for _ in 0..3 {
+            sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+        }
+        assert_eq!(statements.get() - begun, 3);
+        tx.commit().await.unwrap();
+        assert_eq!(statements.get() - begun, 4);
+
+        let before = statements.get();
+        let task = tokio::spawn(async move {
+            sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        });
+        task.await.unwrap();
+        assert!(statements.get() > before, "a task of the test counts too");
     }
 
     #[tokio::test]

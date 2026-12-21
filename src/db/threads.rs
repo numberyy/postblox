@@ -5,6 +5,8 @@
 //! joins two threads into one when its IDs point to both. The result does
 //! not depend on the order in which messages arrive.
 
+use std::collections::HashMap;
+
 use sqlx::{QueryBuilder, Sqlite, SqliteExecutor, Transaction};
 
 use crate::db::DbError;
@@ -45,17 +47,28 @@ pub async fn assign(
     message_ids: &[&str],
     subject: Option<&str>,
 ) -> Result<ThreadId, DbError> {
+    let mut links: HashMap<String, ThreadId> = HashMap::new();
+    for chunk in message_ids.chunks(MAX_IDS_PER_QUERY) {
+        let mut query = QueryBuilder::new(
+            "SELECT message_id_header, thread_id FROM thread_links WHERE account_id = ",
+        );
+        query
+            .push_bind(account_id)
+            .push(" AND message_id_header IN (");
+        let mut list = query.separated(",");
+        for message_id in chunk {
+            list.push_bind(*message_id);
+        }
+        query.push(")");
+        let rows: Vec<(String, ThreadId)> = query.build_query_as().fetch_all(&mut **tx).await?;
+        links.extend(rows);
+    }
+    // The rows come in any order; the order of the IDs decides which thread
+    // stays when two are joined.
     let mut found: Vec<ThreadId> = Vec::new();
-    for message_id in message_ids {
-        let thread: Option<ThreadId> = sqlx::query_scalar(
-            "SELECT thread_id FROM thread_links WHERE account_id = ? AND message_id_header = ?",
-        )
-        .bind(account_id)
-        .bind(message_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if let Some(thread) = thread.filter(|thread| !found.contains(thread)) {
-            found.push(thread);
+    for thread in message_ids.iter().filter_map(|id| links.get(*id)) {
+        if !found.contains(thread) {
+            found.push(*thread);
         }
     }
 
@@ -69,16 +82,16 @@ pub async fn assign(
         None => create(&mut **tx, account_id, subject).await?,
     };
 
-    for message_id in message_ids {
-        sqlx::query(
-            "INSERT OR IGNORE INTO thread_links (account_id, message_id_header, thread_id) \
-             VALUES (?,?,?)",
-        )
-        .bind(account_id)
-        .bind(message_id)
-        .bind(thread)
-        .execute(&mut **tx)
-        .await?;
+    for chunk in message_ids.chunks(MAX_IDS_PER_QUERY) {
+        let mut insert = QueryBuilder::new(
+            "INSERT OR IGNORE INTO thread_links (account_id, message_id_header, thread_id) ",
+        );
+        insert.push_values(chunk, |mut row, message_id| {
+            row.push_bind(account_id)
+                .push_bind(*message_id)
+                .push_bind(thread);
+        });
+        insert.build().execute(&mut **tx).await?;
     }
     Ok(thread)
 }
@@ -147,7 +160,7 @@ mod tests {
     use super::*;
     use sqlx::SqlitePool;
 
-    use crate::db::{test_account, test_pool};
+    use crate::db::{test_account, test_pool, Statements};
 
     async fn count(pool: &SqlitePool) -> i64 {
         let count = sqlx::query_scalar("SELECT count(*) FROM threads");
@@ -195,6 +208,55 @@ mod tests {
 
         assert_eq!(joined, first);
         assert_eq!(assign_one(&pool, account, &["<2@x>"]).await, first);
+        assert_eq!(count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_assign_first_thread_in_the_order_of_the_ids_wins() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let first = assign_one(&pool, account, &["<1@x>"]).await;
+        let second = assign_one(&pool, account, &["<2@x>"]).await;
+
+        let joined = assign_one(&pool, account, &["<3@x>", "<2@x>", "<1@x>"]).await;
+
+        assert_eq!(joined, second);
+        assert_eq!(assign_one(&pool, account, &["<1@x>"]).await, second);
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn test_assign_many_ids_takes_one_query_and_one_insert() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let ids: Vec<String> = (0..100).map(|n| format!("<{n}@x>")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let thread = assign_one(&pool, account, &ids[..50]).await;
+
+        let mut tx = pool.begin().await.unwrap();
+        let statements = Statements::count();
+        let found = assign(&mut tx, account, &ids, None).await.unwrap();
+        assert_eq!(statements.get(), 2);
+        drop(statements);
+        tx.commit().await.unwrap();
+
+        assert_eq!(found, thread);
+        assert_eq!(assign_one(&pool, account, &[ids[99]]).await, thread);
+    }
+
+    #[tokio::test]
+    async fn test_assign_more_ids_than_one_query_holds_finds_the_last_one() {
+        let pool = test_pool().await;
+        let account = test_account(&pool).await;
+        let ids: Vec<String> = (0..1200).map(|n| format!("<{n}@x>")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let thread = assign_one(&pool, account, &ids).await;
+        assert_eq!(assign_one(&pool, account, &[ids[1199]]).await, thread);
+        let other = assign_one(&pool, account, &["<new@x>"]).await;
+        assert_eq!(
+            assign_one(&pool, account, &["<new@x>", ids[1199]]).await,
+            other
+        );
         assert_eq!(count(&pool).await, 1);
     }
 

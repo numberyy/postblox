@@ -76,6 +76,8 @@ release.
   message of 2 MB, a key no longer waits for the wrap of all its text.
 - The mail program draws one time for the events and answers that wait
   together, for example during a sync, not one time for each of them.
+- A first sync takes about half the time. The conversation of a message is found
+  with one query, not with two for each `Message-ID` that the message names.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
