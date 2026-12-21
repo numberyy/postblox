@@ -10,13 +10,17 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::db::messages::{is_best_copy, message_summary_cols};
 use crate::db::DbError;
-use crate::models::{AccountId, FolderId, FolderRole, MessageSummary};
+use crate::models::{AccountId, AddressList, FolderId, FolderRole, MessageId, MessageSummary};
 
 /// Most rows for one page of a client.
 pub const MAX_LIMIT: i64 = 200;
 
 /// Most rows that one query returns.
 pub(crate) const MAX_HITS: i64 = 10_000;
+
+/// Hits that a search compares with the rules of an agent before it checks
+/// more of them.
+pub(crate) const FIRST_CHECKED: i64 = 200;
 
 /// Where to look.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,6 +93,27 @@ pub struct SearchHit {
     pub is_new_sender: bool,
     /// As in [`Sender::warning`](crate::db::senders::Sender::warning).
     pub sender_warning: Option<String>,
+}
+
+/// The parts of a hit that the rules of agents look at.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub(crate) struct Outline {
+    /// The message.
+    pub id: MessageId,
+    /// Account of the message.
+    pub account_id: AccountId,
+    /// Address of the sender.
+    pub from_addr: String,
+    /// `Reply-To` address.
+    pub reply_to: Option<String>,
+    /// `To` addresses.
+    pub to_addrs: AddressList,
+    /// `Cc` addresses.
+    pub cc_addrs: AddressList,
+    /// `Bcc` addresses.
+    pub bcc_addrs: AddressList,
+    /// Subject line.
+    pub subject: Option<String>,
 }
 
 impl Query {
@@ -340,8 +365,58 @@ pub async fn search(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<SearchHit>, DbError> {
-    let mut sql: QueryBuilder<Sqlite> =
-        QueryBuilder::new(concat!("SELECT ", hit_cols!(), " FROM "));
+    let mut sql = QueryBuilder::new(concat!("SELECT ", hit_cols!(), " FROM "));
+    push_matches(&mut sql, query);
+    sql.push(" LIMIT ").push_bind(limit.clamp(1, MAX_HITS));
+    sql.push(" OFFSET ").push_bind(offset.max(0));
+    Ok(sql.build_query_as().fetch_all(pool).await?)
+}
+
+/// The outlines of the newest hits of a query, as [`search`] orders them.
+/// Returns at most 10,200 rows.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the query or row decode fails.
+pub(crate) async fn outlines(
+    pool: &SqlitePool,
+    query: &Query,
+    limit: i64,
+) -> Result<Vec<Outline>, DbError> {
+    let mut sql = QueryBuilder::new(
+        "SELECT m.id, m.account_id, m.from_addr, m.reply_to, m.to_addrs, m.cc_addrs, \
+         m.bcc_addrs, m.subject FROM ",
+    );
+    push_matches(&mut sql, query);
+    sql.push(" LIMIT ")
+        .push_bind(limit.clamp(1, FIRST_CHECKED + MAX_HITS));
+    Ok(sql.build_query_as().fetch_all(pool).await?)
+}
+
+/// The hits of these messages, in the order of `ids`. A message that does
+/// not exist has none.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlx`] if the query or row decode fails.
+pub(crate) async fn hits(pool: &SqlitePool, ids: &[MessageId]) -> Result<Vec<SearchHit>, DbError> {
+    let mut sql = QueryBuilder::new(concat!(
+        "SELECT ",
+        hit_cols!(),
+        " FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id IN ("
+    ));
+    let mut list = sql.separated(",");
+    for id in ids {
+        list.push_bind(*id);
+    }
+    sql.push(")");
+    let mut hits: Vec<SearchHit> = sql.build_query_as().fetch_all(pool).await?;
+    hits.sort_by_key(|hit| ids.iter().position(|id| *id == hit.message.id));
+    Ok(hits)
+}
+
+/// The tables, conditions and order of a query, newest first.
+fn push_matches(sql: &mut QueryBuilder<Sqlite>, query: &Query) {
     if query.text.is_empty() {
         sql.push("messages m JOIN folders f ON f.id = m.folder_id WHERE 1");
     } else {
@@ -371,7 +446,7 @@ pub async fn search(
     match &query.place {
         Place::Named(name) => {
             sql.push(" AND ");
-            push_is_named(&mut sql, "f", name);
+            push_is_named(sql, "f", name);
         }
         Place::Anywhere => {}
         Place::Mail => {
@@ -387,7 +462,7 @@ pub async fn search(
              WHERE o.account_id = m.account_id \
              AND (o.id = m.id OR o.message_id_header = m.message_id_header) AND ",
         );
-        push_is_named(&mut sql, "fo", name);
+        push_is_named(sql, "fo", name);
         sql.push(")");
     }
     for part in &query.parts {
@@ -428,10 +503,7 @@ pub async fn search(
         sql.push(if wanted { " AND " } else { " AND NOT " });
         sql.push(is_new_sender!());
     }
-    sql.push(" ORDER BY m.internal_date DESC, m.uid DESC LIMIT ")
-        .push_bind(limit.clamp(1, MAX_HITS));
-    sql.push(" OFFSET ").push_bind(offset.max(0));
-    Ok(sql.build_query_as().fetch_all(pool).await?)
+    sql.push(" ORDER BY m.internal_date DESC, m.uid DESC");
 }
 
 /// Whether the folder has the role or the name that a person wrote.
@@ -770,6 +842,149 @@ mod tests {
             let hits = search(&mailbox.pool, &query, 10, 0).await.unwrap();
             assert_eq!(hits.len(), count);
         }
+    }
+
+    #[tokio::test]
+    async fn test_outlines_have_the_hits_of_search_in_its_order() {
+        let mut mailbox = Mailbox::new().await;
+        let pool = mailbox.pool.clone();
+        let all = test_folder(&pool, mailbox.account, "All", FolderRole::All).await;
+        let trash = test_folder(&pool, mailbox.account, "Bin", FolderRole::Trash).await;
+        let now = Utc::now();
+        let same = Some("same@example.com".to_string());
+        mailbox
+            .add("Invoice for March", |m| {
+                m.flags = MessageFlags::from(["\\Seen", "\\Flagged"]);
+                m.reply_to = Some("desk@example.com".into());
+                m.internal_date = now;
+            })
+            .await;
+        mailbox
+            .add("March holidays", |m| {
+                m.from_addr = "carol@example.com".into();
+                m.cc_addrs = AddressList::from(["dave@example.com", "erin@example.com"]);
+                m.bcc_addrs = AddressList::from(["frank@example.com"]);
+                m.internal_date = now;
+            })
+            .await;
+        mailbox
+            .add("Grüße aus Köln", |m| {
+                m.internal_date = "2020-05-05T12:00:00Z".parse().unwrap();
+                m.message_id_header = same.clone();
+            })
+            .await;
+        mailbox
+            .add("Grüße aus Köln", |m| {
+                m.folder_id = all;
+                m.message_id_header = same;
+            })
+            .await;
+        mailbox.add("deleted march", |m| m.folder_id = trash).await;
+        mailbox.add("", |m| m.subject = None).await;
+        let other = test_account(&pool).await;
+        let elsewhere = test_folder(&pool, other, "INBOX", FolderRole::Inbox).await;
+        let mut theirs = messages::test_message(other, elsewhere, 1);
+        theirs.subject = Some("March for them".into());
+        messages::create(&pool, &theirs).await.unwrap();
+
+        let texts = [
+            "",
+            "march",
+            "march -invoice",
+            "from:carol",
+            "to:erin",
+            "subject:grüße",
+            "in:anywhere",
+            "in:bin",
+            "-in:bin",
+            "in:anywhere -in:all",
+            "is:unread",
+            "is:starred",
+            "has:attachment",
+            "-has:attachment",
+            "after:7d",
+            "before:2021-01-01",
+            "zebra",
+        ];
+        let choices = [
+            None,
+            Some(vec![mailbox.account]),
+            Some(vec![mailbox.account, other]),
+            Some(vec![]),
+        ];
+        for text in texts {
+            for accounts in choices.clone() {
+                let query = Query {
+                    accounts,
+                    ..Query::parse(text).unwrap()
+                };
+                let hits = search(&pool, &query, 100, 0).await.unwrap();
+                let expected: Vec<Outline> = hits
+                    .into_iter()
+                    .map(|hit| Outline {
+                        id: hit.message.id,
+                        account_id: hit.message.account_id,
+                        from_addr: hit.message.from_addr,
+                        reply_to: hit.message.reply_to,
+                        to_addrs: hit.message.to_addrs,
+                        cc_addrs: hit.message.cc_addrs,
+                        bcc_addrs: hit.message.bcc_addrs,
+                        subject: hit.message.subject,
+                    })
+                    .collect();
+                let found = outlines(&pool, &query, 100).await.unwrap();
+                assert_eq!(found, expected, "{text} {:?}", query.accounts);
+            }
+        }
+        let everywhere = Query::parse("in:anywhere").unwrap();
+        assert_eq!(outlines(&pool, &everywhere, 100).await.unwrap().len(), 7);
+        for limit in [-1, 0, 1] {
+            let found = outlines(&pool, &Query::default(), limit).await.unwrap();
+            assert_eq!(found.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hits_come_in_the_order_of_the_ids() {
+        let mut mailbox = Mailbox::new().await;
+        let pool = mailbox.pool.clone();
+        for subject in ["a", "b", "c"] {
+            mailbox
+                .add(subject, |m| m.from_addr = format!("{subject}@example.com"))
+                .await;
+        }
+        crate::db::senders::note(
+            &pool,
+            "b@example.com",
+            None,
+            crate::models::SenderState::New,
+        )
+        .await
+        .unwrap();
+        let found = search(&pool, &Query::default(), 10, 0).await.unwrap();
+        let file = NewAttachment {
+            message_id: found[2].message.id,
+            filename: "f".into(),
+            content_type: "text/plain".into(),
+            content_id: None,
+            size_bytes: 1,
+            disposition: AttachmentDisposition::Attachment,
+            storage_path: "f".into(),
+        };
+        crate::db::attachments::create(&pool, &file).await.unwrap();
+        let found = search(&pool, &Query::default(), 10, 0).await.unwrap();
+        assert!(found[1].is_new_sender);
+        assert_eq!(found[2].attachment_count, 1);
+        let ids: Vec<MessageId> = found.iter().map(|hit| hit.message.id).collect();
+
+        assert!(hits(&pool, &[]).await.unwrap().is_empty());
+        assert_eq!(hits(&pool, &ids[1..2]).await.unwrap(), found[1..2]);
+        assert_eq!(hits(&pool, &ids).await.unwrap(), found);
+        let order = [ids[2], ids[0], ids[1]];
+        let expected = [found[2].clone(), found[0].clone(), found[1].clone()];
+        assert_eq!(hits(&pool, &order).await.unwrap(), expected);
+        let with_gone = [MessageId::new(), ids[0]];
+        assert_eq!(hits(&pool, &with_gone).await.unwrap(), found[..1]);
     }
 
     #[test]

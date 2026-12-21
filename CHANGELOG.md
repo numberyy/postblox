@@ -59,6 +59,8 @@ release.
 - Each account has one connection that stays open. A long download does not stop
   other work, and it continues where it ended.
 - A conversation is found by `Message-ID`, not by subject.
+- A search of an agent from which a rule hides much of the mail takes about half
+  the time.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
