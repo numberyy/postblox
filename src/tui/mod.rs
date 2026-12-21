@@ -59,6 +59,9 @@ const RETRY_TIME: Duration = Duration::from_secs(2);
 /// Longest wait for the last save when the program must end.
 const LAST_SAVE_TIME: Duration = Duration::from_secs(5);
 
+/// Most events and answers that one pass of the loop takes before it draws.
+const MAX_READY: usize = 256;
+
 type Connection = (Client, mpsc::Receiver<Event>);
 
 /// Why the mail program ended.
@@ -238,7 +241,10 @@ impl Program {
                 event = next_event(events) => {
                     self.app.now = Instant::now();
                     match event {
-                        Some(event) => self.app.on_event(&event),
+                        Some(event) => {
+                            self.app.on_event(&event);
+                            self.take_ready();
+                        }
                         None => {
                             self.connection = None;
                             self.app.is_connected = false;
@@ -249,6 +255,7 @@ impl Program {
                 Some(Ok((then, answer))) = self.answers.join_next() => {
                     self.app.now = Instant::now();
                     self.app.on_answer(then, answer);
+                    self.take_ready();
                 }
                 Some(Ok((path, picture))) = self.reading.join_next() => {
                     let background = self.app.theme.theme().text.bg;
@@ -276,6 +283,13 @@ impl Program {
                 }
             }
         }
+    }
+
+    /// After an event or an answer, take the others that wait. Not after a
+    /// key: the errands of a key, such as the editor, run first.
+    fn take_ready(&mut self) {
+        let events = self.connection.as_mut().map(|(_, events)| events);
+        take_ready(&mut self.app, events, &mut self.answers);
     }
 
     /// Send the requests of the app. Without a daemon, they fail.
@@ -433,6 +447,28 @@ impl Keys {
         self.is_reading = false;
         input
     }
+}
+
+/// Take the events and answers that are already here, so that many of them
+/// give one drawing. Returns how many it took.
+fn take_ready(
+    app: &mut App,
+    mut events: Option<&mut mpsc::Receiver<Event>>,
+    answers: &mut JoinSet<(Then, Result<Value, String>)>,
+) -> usize {
+    for taken in 0..MAX_READY {
+        let event = events
+            .as_deref_mut()
+            .and_then(|events| events.try_recv().ok());
+        if let Some(event) = event {
+            app.on_event(&event);
+        } else if let Some(Ok((then, answer))) = answers.try_join_next() {
+            app.on_answer(then, answer);
+        } else {
+            return taken;
+        }
+    }
+    MAX_READY
 }
 
 /// The next event, or never when there is no connection.

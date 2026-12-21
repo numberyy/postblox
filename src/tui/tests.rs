@@ -1748,3 +1748,38 @@ async fn test_open_message_that_can_not_be_saved_is_not_dropped_in_silence() {
     let result = program.save_open_message().await;
     assert!(matches!(result, Err(super::TuiError::Unsaved)));
 }
+
+#[tokio::test]
+async fn test_take_ready_takes_waiting_events_and_answers_for_one_drawing() {
+    let mut app = App::new(ThemeName::Dark, Instant::now());
+    let (sender, mut events) = tokio::sync::mpsc::channel(300);
+    let mut answers = tokio::task::JoinSet::new();
+    assert_eq!(
+        super::take_ready(&mut app, Some(&mut events), &mut answers),
+        0
+    );
+    for _ in 0..300 {
+        let event = Event {
+            topic: Topic::MailNew,
+            data: Value::Null,
+        };
+        sender.try_send(event).unwrap();
+    }
+    for _ in 0..10 {
+        answers.spawn(async { (super::app::Then::Nothing, Ok(Value::Null)) });
+    }
+    // The answers are done when this task runs again.
+    tokio::task::yield_now().await;
+    let mut passes = Vec::new();
+    loop {
+        match super::take_ready(&mut app, Some(&mut events), &mut answers) {
+            0 => break,
+            taken => passes.push(taken),
+        }
+    }
+    eprintln!("310 waiting events and answers, taken in these passes: {passes:?}");
+    assert_eq!(passes, [super::MAX_READY, 310 - super::MAX_READY]);
+    assert!(app.mail.is_stale);
+    assert!(answers.is_empty() && events.is_empty());
+    assert_eq!(super::take_ready(&mut app, None, &mut answers), 0);
+}

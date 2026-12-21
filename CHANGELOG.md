@@ -74,6 +74,8 @@ release.
   number of links.
 - The reader wraps the text of a message one time, not after each key. In a
   message of 2 MB, a key no longer waits for the wrap of all its text.
+- The mail program draws one time for the events and answers that wait
+  together, for example during a sync, not one time for each of them.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
