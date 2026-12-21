@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use super::paths;
 use super::pictures::Picture;
 use super::rows::{moved, Rows};
 use super::rules;
-use super::text::{messages, some_of, Editor};
+use super::text::{messages, some_of, wrap, Editor};
 use super::theme::ThemeName;
 use crate::db::senders::Sender;
 use crate::ipc::{Event, Topic};
@@ -134,6 +135,10 @@ pub(super) struct Reader {
     /// Scroll to the focus at the next drawing.
     pub(super) must_show_focus: bool,
     pub(super) scroll: usize,
+    /// The width of the rows in `text_rows`.
+    columns: usize,
+    /// The rows of the text of each message, made when it is first shown.
+    text_rows: Vec<Option<Vec<Range<usize>>>>,
 }
 
 impl Reader {
@@ -149,12 +154,28 @@ impl Reader {
             .collect();
         Self {
             row,
+            text_rows: vec![None; messages.len()],
             messages,
             is_open,
             focus: wanted.unwrap_or(last),
             must_show_focus: true,
             scroll: 0,
+            columns: 0,
         }
+    }
+
+    /// The text of a message and its rows in `columns`. The rows stay until
+    /// the width changes: a text can have 2 MB, and the reader is drawn after
+    /// each key.
+    pub(super) fn text_rows(&mut self, index: usize, columns: usize) -> (&str, &[Range<usize>]) {
+        if columns != self.columns {
+            self.columns = columns;
+            self.text_rows.fill(None);
+        }
+        let text = self.messages[index].message.text_body.as_deref();
+        let text = text.unwrap_or_default().trim_end();
+        let rows = self.text_rows[index].get_or_insert_with(|| wrap(text, columns));
+        (text, rows)
     }
 
     fn step(&mut self, is_next: bool) {

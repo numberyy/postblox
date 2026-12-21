@@ -72,6 +72,8 @@ release.
 - A conversation of HTML mail opens in about a ninth of the time. The daemon
   finds the links of a message only when you press `l`, so the reader shows no
   number of links.
+- The reader wraps the text of a message one time, not after each key. In a
+  message of 2 MB, a key no longer waits for the wrap of all its text.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
