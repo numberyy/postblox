@@ -495,14 +495,16 @@ impl AccountTask {
             let uids = self.select(session, &folder, &messages).await?;
             session.store_flags(&uids, add, remove).await?;
             let mut changed = Vec::new();
+            let mut tx = db::write(&self.pool).await?;
             for message in &messages {
                 let mut flags = message.flags.to_vec();
                 flags.retain(|flag| !remove.contains(flag) && !add.contains(flag));
                 flags.extend_from_slice(add);
                 let flags = MessageFlags::from(flags);
-                db::messages::set_flags(&self.pool, message.id, &flags).await?;
+                db::messages::set_flags(&mut *tx, message.id, &flags).await?;
                 changed.push(json!({"id": message.id, "flags": flags}));
             }
+            tx.commit().await?;
             self.publish_change(folder.id, json!([]), json!(changed));
         }
         Ok(())

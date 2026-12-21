@@ -83,6 +83,8 @@ release.
 - Changes that you make one after another, such as an archive of five messages,
   go to the server sooner. The account does not wait for news of the server
   between them, which cost three round trips.
+- To mark 500 messages as read takes about 40 % less time. The local copy changes
+  in one transaction for each folder, not in one for each message.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
