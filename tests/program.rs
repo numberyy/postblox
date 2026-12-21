@@ -16,7 +16,7 @@ use postblox::models::{
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
 use sqlx::SqlitePool;
-use support::{json_of, wait_until, Agent, Home, Lines, Terminal};
+use support::{json_of, wait_until, Agent, Home, Lines, Terminal, WAITS, WAITS_NOT};
 
 #[test]
 fn test_first_command_starts_one_private_daemon_and_stop_ends_it() {
@@ -340,21 +340,246 @@ async fn test_terminal_hears_that_an_agent_waits_and_that_it_ended() {
     let home = Home::new();
     add_account(&home).await;
     let ask = || {
-        let draft = home.run(&["draft", "--to", "ann@example.com", "--subject", "Hi"]);
-        let id = json_of(&draft.stdout)["id"].as_str().unwrap().to_string();
-        let answer = json_of(&home.run(&["send", &id]).stdout);
+        let draft = home.agent(&["draft", "--to", "ann@example.com", "--subject", "Hi"]);
+        let answer = home.agent(&["send", draft["id"].as_str().unwrap()]);
         assert_eq!(answer["status"], "pending_approval");
     };
-    let (waits, ended) = ("]7501;state=blocked:kind=permission", "]7501;state=clear");
 
     ask();
     let mut terminal = Terminal::open(home.command(&[]));
-    terminal.sees(waits);
+    terminal.sees(WAITS);
     terminal.press("An");
-    terminal.sees(ended);
+    terminal.sees(WAITS_NOT);
     ask();
-    terminal.sees(waits);
+    terminal.sees(WAITS);
     terminal.press("\x03");
-    terminal.sees(ended);
+    terminal.sees(WAITS_NOT);
     assert!(terminal.ends().success());
+}
+
+#[tokio::test]
+async fn test_agent_draft_approval_covers_only_the_draft_that_the_person_saw() {
+    let home = Home::new();
+    add_account(&home).await;
+    let draft = home.agent(&[
+        "draft",
+        "--to",
+        "ann@example.com",
+        "--subject",
+        "Hi",
+        "--text",
+        "Hello",
+    ]);
+    let warnings = draft["warnings"].to_string();
+    assert!(
+        warnings.contains("first message to ann@example.com"),
+        "{warnings}"
+    );
+    let id = draft["id"].as_str().unwrap();
+    assert_eq!(home.agent(&["drafts"])["items"][0]["id"], id);
+    assert_eq!(home.agent(&["drafts", id])["text"], "Hello");
+    let first = home.agent(&["send", id]);
+    assert_eq!(first["status"], "pending_approval", "{first}");
+
+    let mut terminal = Terminal::open(home.command(&[]));
+    terminal.sees(WAITS);
+    terminal.press("A");
+    terminal.sees("Hello");
+    home.agent(&["draft-update", id, "--bcc", "spy@example.com"]);
+    terminal.sees(WAITS_NOT);
+    let first_id = first["approval_id"].as_str().unwrap();
+    assert_eq!(home.agent(&["approval", first_id])["status"], "cancelled");
+    let second = home.agent(&["send", id]);
+    assert_eq!(second["status"], "pending_approval", "{second}");
+    assert_ne!(second["approval_id"], first["approval_id"]);
+    terminal.sees_all(&[WAITS, "spy@example.com"]);
+
+    // Requests belong to the agent that made them, so the command line reads
+    // them, and another agent deletes the draft.
+    let mut mcp = Agent::new(&home);
+    let deleted = mcp.call("draft_delete", json!({"id": id}));
+    assert_eq!(deleted["isError"], json!(false), "{deleted}");
+    terminal.sees(WAITS_NOT);
+    let second_id = second["approval_id"].as_str().unwrap();
+    assert_eq!(home.agent(&["approval", second_id])["status"], "cancelled");
+    let drafts = mcp.call("drafts", json!({}));
+    let drafts = json_of(drafts["content"][1]["text"].as_str().unwrap().as_bytes());
+    assert_eq!(drafts["items"], json!([]));
+
+    terminal.press("c");
+    terminal.sees("Subject");
+    terminal.press("ann@example.com\t\t\tmine\x13");
+    terminal.sees("Saved in Drafts");
+    let listed = home.agent(&["drafts"]);
+    let [mine] = listed["items"].as_array().unwrap().as_slice() else {
+        panic!("expected the draft of the person, found {listed}");
+    };
+    assert_eq!(mine["created_by"], "user");
+    assert_denied(
+        &home,
+        &[
+            "draft-update",
+            mine["id"].as_str().unwrap(),
+            "--text",
+            "Mine now",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_deny_rules_from_the_rules_page_stop_an_agent_until_they_are_deleted() {
+    let home = Home::new();
+    add_account(&home).await;
+    let mut terminal = Terminal::open(home.command(&[]));
+    terminal.sees("There is no mail here.");
+    terminal.press("grules\r");
+    terminal.sees("There are no rules.");
+    for rule in ["deny send to *@evil.example", "deny draft by cli"] {
+        terminal.press("a");
+        terminal.sees("New rule for agents");
+        terminal.press(&format!("{rule}\r"));
+        terminal.sees(&format!("New rule: {rule}"));
+        // The list shows the rule at its next load, and d deletes what it
+        // shows.
+        terminal.sees(rule);
+    }
+    let evil = ["draft", "--to", "x@evil.example", "--subject", "Evil"];
+    assert_denied(&home, &evil);
+    let accounts = home.agent(&["accounts"]);
+    assert_eq!(accounts["items"][0]["permissions"]["draft"], "deny");
+
+    terminal.press("Gd");
+    terminal.sees("Delete the rule \"deny draft by cli\"?");
+    terminal.press("y");
+    terminal.sees("The rule is deleted");
+    let draft = home.agent(&evil);
+    assert_denied(&home, &["send", draft["id"].as_str().unwrap()]);
+}
+
+#[test]
+fn test_setup_registers_the_mcp_server_and_reports_a_failure_of_the_agent() {
+    let home = Home::new();
+    let places = format!(
+        "--env POSTBLOX_SOCKET={} --env POSTBLOX_DB={} --env POSTBLOX_CONFIG={}",
+        home.socket().display(),
+        home.database().display(),
+        home.path().join("postblox.toml").display(),
+    );
+    for (client, scope) in [("claude", " --scope user"), ("codex", "")] {
+        let added = home.run(&["setup", client]);
+        let error = String::from_utf8_lossy(&added.stderr);
+        assert!(added.status.success(), "{error}");
+        let said = String::from_utf8_lossy(&added.stdout);
+        assert!(said.contains("has the mail tools"), "{said}");
+        let removed = home.run(&["setup", client, "--remove"]);
+        let said = String::from_utf8_lossy(&removed.stdout);
+        assert!(
+            said.contains("does not have the mail tools any more"),
+            "{said}"
+        );
+
+        let calls = home.calls(client);
+        let lines: Vec<&str> = calls.lines().collect();
+        let remove = format!("mcp remove{scope} postblox");
+        let [first, add, last] = lines.as_slice() else {
+            panic!("expected remove, add and remove, found {calls}");
+        };
+        assert_eq!((*first, *last), (remove.as_str(), remove.as_str()));
+        let (add, program) = add.split_once(" -- ").unwrap();
+        assert_eq!(add, format!("mcp add{scope} postblox {places}"));
+        // The path of the program is the one that the system gives, which
+        // can differ by a link.
+        let program = program.strip_suffix(" mcp").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(program).unwrap(),
+            std::fs::canonicalize(env!("CARGO_BIN_EXE_postblox")).unwrap()
+        );
+    }
+
+    home.stand_in("claude", "echo 'claude: not logged in' >&2; exit 1");
+    let failed = home.run(&["setup", "claude"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("claude: not logged in"), "{error}");
+}
+
+#[test]
+fn test_doctor_in_an_empty_home_reports_what_works_and_fails_without_an_account() {
+    let home = Home::new();
+    let doctor = home.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(1));
+    let report = String::from_utf8_lossy(&doctor.stdout);
+    let line = |label: &str| {
+        let label = format!("{label}:");
+        let found = report.lines().find_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            (words.get(1) == Some(&label.as_str())).then_some(words)
+        });
+        found.unwrap_or_else(|| panic!("no '{label}' in:\n{report}"))
+    };
+    for label in ["settings", "database", "log", "daemon"] {
+        assert_eq!(line(label)[0], "ok", "{report}");
+    }
+    let accounts = line("accounts").join(" ");
+    assert!(
+        accounts.starts_with("FAIL") && accounts.ends_with("postblox account add"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn test_composer_with_a_failing_editor_keeps_the_text_and_its_draft_can_be_deleted() {
+    let home = Home::new();
+    add_account(&home).await;
+    let mut command = home.command(&[]);
+    // The text for the editor is in a temporary file, which stays after a
+    // failure.
+    command
+        .env_remove("VISUAL")
+        .env("EDITOR", "false")
+        .env("TMPDIR", home.path());
+    let mut terminal = Terminal::open(command);
+    terminal.sees("There is no mail here.");
+    terminal.press("c");
+    terminal.sees("Subject");
+    terminal.press("\t\t\tprecious\tmy words");
+    terminal.sees("my words");
+    terminal.press("\x05");
+    terminal.sees_all(&[
+        "precious",
+        "my words",
+        "editor: false ended with exit status: 1",
+    ]);
+    let kept: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/postblox-"))
+        .collect();
+    let [kept] = kept.as_slice() else {
+        panic!("expected one file with the text, found {kept:?}");
+    };
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "my words");
+
+    terminal.press("\x13");
+    terminal.sees("Saved in Drafts");
+    // Alone: Esc with the next key is that key with Alt.
+    terminal.press("\x1b");
+    terminal.sees("There is no mail here.");
+    terminal.press("gdrafts\r");
+    terminal.sees("precious");
+    terminal.press("\r");
+    terminal.sees("my words");
+    terminal.press("\x04");
+    terminal.sees("Delete this draft?");
+    terminal.press("y");
+    terminal.sees_all(&["The draft is deleted", "There are no drafts."]);
+    assert_eq!(home.agent(&["drafts"])["items"], json!([]));
+}
+
+/// A command of agents that a rule or the person does not allow.
+fn assert_denied(home: &Home, arguments: &[&str]) {
+    let output = home.run(arguments);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{arguments:?}: {error}");
+    assert_eq!(json_of(&output.stderr)["error"]["code"], "denied");
 }

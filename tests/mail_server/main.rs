@@ -18,7 +18,7 @@ use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use smtp::AfterData;
-use support::{json_of, wait_until, Agent, Home, Lines, Terminal, SECRETS, WAIT};
+use support::{json_of, wait_until, Agent, Home, Lines, Terminal, SECRETS, WAIT, WAITS, WAITS_NOT};
 
 mod smtp;
 #[path = "../support/mod.rs"]
@@ -79,11 +79,6 @@ impl Servers {
 /// Mail goes out without a hold.
 const AT_ONCE: &str = "[sending]\nundo_seconds = 0\n";
 
-/// The report of the mail program that an agent waits for the person, and
-/// the report that nobody waits any more.
-const WAITS: &str = "\x1b]7501;state=blocked:kind=permission";
-const WAITS_NOT: &str = "\x1b]7501;state=clear";
-
 /// The program, and a person who uses it.
 struct Lab {
     /// For the setup only: the person decides in the mail program.
@@ -121,22 +116,10 @@ impl Lab {
         assert!(stopped.status.success(), "{error}");
     }
 
-    /// A command of agents that must succeed, and its answer.
-    fn agent(&self, arguments: &[&str]) -> Value {
-        self.agent_with_input(arguments, "")
-    }
-
-    fn agent_with_input(&self, arguments: &[&str], input: &str) -> Value {
-        let output = self.home.run_with_input(arguments, input);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{arguments:?}: {error}");
-        json_of(&output.stdout)
-    }
-
     /// A new draft of the agent with the `arguments` of `postblox draft`.
     /// Returns its id.
     fn draft(&self, arguments: &[&str]) -> String {
-        let draft = self.agent(&[&["draft"], arguments].concat());
+        let draft = self.home.agent(&[&["draft"], arguments].concat());
         draft["id"].as_str().unwrap().to_string()
     }
 
@@ -412,11 +395,11 @@ async fn test_agent_reads_and_searches_real_mail_and_leaves_it_unread() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 4).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 4).then_some(())
     });
     let mut answers = Vec::new();
 
-    let accounts = lab.agent(&["accounts"]);
+    let accounts = lab.home.agent(&["accounts"]);
     let account = &accounts["items"][0];
     assert_eq!(account["email"], user);
     assert_eq!(account["permissions"]["send"], "ask");
@@ -432,16 +415,16 @@ async fn test_agent_reads_and_searches_real_mail_and_leaves_it_unread() {
     assert_eq!(inbox.unwrap()["unread"], 4);
     answers.push(accounts.clone());
 
-    let from_ann = lab.agent(&["search", "from:ann"]);
+    let from_ann = lab.home.agent(&["search", "from:ann"]);
     assert_eq!(rows(&from_ann).len(), 1, "{from_ann}");
     assert_eq!(from_ann["items"][0]["subject"], "Plan");
     assert_eq!(from_ann["items"][0]["from"], "Ann <ann@example.com>");
-    let first = lab.agent(&["search", "", "--limit", "1"]);
+    let first = lab.home.agent(&["search", "", "--limit", "1"]);
     assert_eq!((rows(&first).len(), &first["next_offset"]), (1, &json!(1)));
-    let rest = lab.agent(&["search", "", "--offset", "1"]);
+    let rest = lab.home.agent(&["search", "", "--offset", "1"]);
     assert_eq!(rows(&rest).len(), 3, "{rest}");
     assert!(rest.get("next_offset").is_none(), "{rest}");
-    let with_file = lab.agent(&["search", "has:attachment is:unread"]);
+    let with_file = lab.home.agent(&["search", "has:attachment is:unread"]);
     assert_eq!(rows(&with_file).len(), 1, "{with_file}");
     assert_eq!(with_file["items"][0]["from"], "Bob <bob@example.com>");
     answers.extend([from_ann, first, rest.clone(), with_file]);
@@ -450,26 +433,28 @@ async fn test_agent_reads_and_searches_real_mail_and_leaves_it_unread() {
         let row = rows(&rest).iter().find(|row| row["subject"] == subject);
         row.unwrap()["id"].as_str().unwrap().to_string()
     };
-    let thread = lab.agent(&["read", &id_of("Re: Plan"), "--thread"]);
+    let thread = lab.home.agent(&["read", &id_of("Re: Plan"), "--thread"]);
     let subjects: Vec<&Value> = rows(&thread).iter().map(|row| &row["subject"]).collect();
     assert_eq!(subjects, ["Plan", "Re: Plan"]);
     let reply = &thread["items"][1];
     assert_eq!(reply["quotes_removed"], true, "{reply}");
     let text = reply["text"].as_str().unwrap();
     assert!(text.lines().all(|line| !line.starts_with('>')), "{text}");
-    let part = lab.agent(&["read", &id_of("Plan"), "--offset", "2", "--limit", "3"]);
+    let part = lab
+        .home
+        .agent(&["read", &id_of("Plan"), "--offset", "2", "--limit", "3"]);
     assert_eq!(part["items"][0]["text"], "all");
     assert_eq!(part["items"][0]["next_offset"], 5);
-    let with_file = lab.agent(&["read", &id_of("Files")]);
+    let with_file = lab.home.agent(&["read", &id_of("Files")]);
     assert_eq!(with_file["items"][0]["attachments"][0]["filename"], "a.txt");
-    let count = lab.agent(&["sql", "SELECT count(*) FROM messages"]);
+    let count = lab.home.agent(&["sql", "SELECT count(*) FROM messages"]);
     assert_eq!(count["items"][0]["count(*)"], 4, "{count}");
-    let schema = lab.agent(&["sql"]);
+    let schema = lab.home.agent(&["sql"]);
     assert!(!rows(&schema).is_empty());
     answers.extend([thread, part, with_file, count]);
-    let escaped = rows(&lab.agent(&["search", "from:eve"]))[0].clone();
+    let escaped = rows(&lab.home.agent(&["search", "from:eve"]))[0].clone();
     assert!(escaped["subject"].as_str().unwrap().contains("alert"));
-    answers.push(lab.agent(&["read", escaped["id"].as_str().unwrap()]));
+    answers.push(lab.home.agent(&["read", escaped["id"].as_str().unwrap()]));
     answers.push(escaped);
 
     let mut mcp = Agent::new(&lab.home);
@@ -519,8 +504,10 @@ async fn test_agent_mail_leaves_after_the_person_approved_it_in_the_mail_program
         "--attach",
         "./größe.txt",
     ];
-    let draft = lab.agent_with_input(&arguments, "Hallo Ann,\n.\nFrom here on\n");
-    let asked = lab.agent(&["send", draft["id"].as_str().unwrap()]);
+    let draft = lab
+        .home
+        .agent_with_input(&arguments, "Hallo Ann,\n.\nFrom here on\n");
+    let asked = lab.home.agent(&["send", draft["id"].as_str().unwrap()]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
 
     let mut terminal = Terminal::open(lab.home.command(&[]));
@@ -531,7 +518,9 @@ async fn test_agent_mail_leaves_after_the_person_approved_it_in_the_mail_program
     terminal.press_until("y", WAITS_NOT);
     terminal.sees("Approved");
     let approval = asked["approval_id"].as_str().unwrap();
-    let done = lab.agent(&["approval", approval, "--wait-seconds", "50"]);
+    let done = lab
+        .home
+        .agent(&["approval", approval, "--wait-seconds", "50"]);
     assert_eq!(done["status"], "done", "{done}");
     let sent = smtp.received().await;
     assert_eq!(sent.from, user);
@@ -544,7 +533,7 @@ async fn test_agent_mail_leaves_after_the_person_approved_it_in_the_mail_program
     let body = parsed.text_body.unwrap_or_default();
     assert!(body.lines().any(|line| line == "."), "{body}");
     wait_until("the copy in Sent", || {
-        (rows(&lab.agent(&["search", "in:sent"])).len() == 1).then_some(())
+        (rows(&lab.home.agent(&["search", "in:sent"])).len() == 1).then_some(())
     });
     let mut other = servers.other_client(user).await;
     assert_eq!(on_server(&mut other, "Sent").await.len(), 1);
@@ -562,8 +551,8 @@ async fn test_agent_mail_leaves_after_the_person_approved_it_in_the_mail_program
         "--text",
         "-",
     ];
-    let draft = lab.agent_with_input(&arguments, &long);
-    let asked = lab.agent(&["send", draft["id"].as_str().unwrap()]);
+    let draft = lab.home.agent_with_input(&arguments, &long);
+    let asked = lab.home.agent(&["send", draft["id"].as_str().unwrap()]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     terminal.sees(WAITS);
     // "Read the request to its end first: space". A notice is drawn only
@@ -599,7 +588,7 @@ async fn test_rules_and_the_daily_limit_decide_what_an_agent_sends() {
     }
 
     let first = lab.draft(&["--to", "ann@example.com", "--subject", "First"]);
-    let done = lab.agent(&["send", &first]);
+    let done = lab.home.agent(&["send", &first]);
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(smtp.received().await.to, ["ann@example.com"]);
     let evil = lab.draft(&[
@@ -614,9 +603,12 @@ async fn test_rules_and_the_daily_limit_decide_what_an_agent_sends() {
     assert_eq!(denied.status.code(), Some(4));
     assert_eq!(json_of(&denied.stderr)["error"]["code"], "denied");
     let other = lab.draft(&["--to", "x@other.example", "--subject", "Other"]);
-    assert_eq!(lab.agent(&["send", &other])["status"], "pending_approval");
+    assert_eq!(
+        lab.home.agent(&["send", &other])["status"],
+        "pending_approval"
+    );
     let bob = lab.draft(&["--to", "bob@example.com", "--subject", "Bob"]);
-    let limited = lab.agent(&["send", &bob]);
+    let limited = lab.home.agent(&["send", &bob]);
     assert_eq!(limited["status"], "pending_approval", "{limited}");
 
     // Waiting requests come in the order in which they came.
@@ -634,7 +626,7 @@ async fn test_rules_and_the_daily_limit_decide_what_an_agent_sends() {
     terminal.sees("Delete the rule \"deny send to *@evil.example\"?");
     terminal.press("y");
     terminal.sees("The rule is deleted");
-    let asked = lab.agent(&["send", &evil]);
+    let asked = lab.home.agent(&["send", &evil]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     assert!(smtp.messages.try_recv().is_err());
 }
@@ -668,14 +660,14 @@ async fn test_message_waits_before_it_leaves_and_z_stops_it() {
 
     let draft = lab.draft(&["--to", "ann@example.com", "--subject", "by-agent"]);
     let stopped = std::thread::scope(|scope| {
-        let sending = scope.spawn(|| lab.agent(&["send", &draft]));
+        let sending = scope.spawn(|| lab.home.agent(&["send", &draft]));
         terminal.sees("by-agent");
         terminal.press("z");
         sending.join().unwrap()
     });
     assert_eq!(stopped["status"], "stopped", "{stopped}");
     terminal.sees("It was not sent. Here is the draft");
-    let again = lab.agent(&["send", &draft]);
+    let again = lab.home.agent(&["send", &draft]);
     assert_eq!(again["status"], "pending_approval", "{again}");
     terminal.press("\x1b");
     terminal.sees("allow send to *@example.com");
@@ -689,7 +681,7 @@ async fn test_message_waits_before_it_leaves_and_z_stops_it() {
     assert!(smtp.messages.try_recv().is_err());
 
     let late = lab.draft(&["--to", "ann@example.com", "--subject", "late"]);
-    let done = lab.agent(&["send", &late]);
+    let done = lab.home.agent(&["send", &late]);
     assert_eq!(done["status"], "done", "{done}");
     let sent = postblox::mail::parser::parse(&smtp.received().await.data).unwrap();
     assert_eq!(sent.subject.as_deref(), Some("late"));
@@ -713,7 +705,7 @@ async fn test_send_that_a_crash_interrupted_goes_out_again_only_from_the_person(
         .await
         .unwrap();
     let draft = lab.draft(&["--to", "ann@example.com", "--subject", "crash"]);
-    let asked = lab.agent(&["send", &draft]);
+    let asked = lab.home.agent(&["send", &draft]);
     let approval = asked["approval_id"].as_str().unwrap();
     let mut terminal = Terminal::open(lab.home.command(&[]));
     terminal.sees(WAITS);
@@ -736,7 +728,7 @@ async fn test_send_that_a_crash_interrupted_goes_out_again_only_from_the_person(
     // The server answers the connection of the dead daemon, which is gone.
     smtp.release();
 
-    let failed = lab.agent(&["approval", approval]);
+    let failed = lab.home.agent(&["approval", approval]);
     assert_eq!(failed["status"], "failed", "{failed}");
     assert_eq!(failed["error"]["code"], "interrupted", "{failed}");
     let again = lab.home.run(&["send", &draft]);
@@ -770,7 +762,7 @@ async fn test_send_that_a_crash_interrupted_goes_out_again_only_from_the_person(
     terminal.sees(user);
     terminal.press("\x1b");
     terminal.sees("[unknown]");
-    let state = lab.agent(&["drafts", &draft]);
+    let state = lab.home.agent(&["drafts", &draft]);
     assert_eq!(state["sending"], "unknown", "{state}");
     terminal.press("\x03");
     assert!(terminal.ends().success());
@@ -814,10 +806,10 @@ async fn test_changes_from_keys_and_from_agents_reach_the_server() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 5).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 5).then_some(())
     });
     let id_of = |subject: &str| {
-        let found = lab.agent(&["search", &format!("subject:{subject}")]);
+        let found = lab.home.agent(&["search", &format!("subject:{subject}")]);
         rows(&found)[0]["id"].as_str().unwrap().to_string()
     };
 
@@ -876,12 +868,12 @@ async fn test_changes_from_keys_and_from_agents_reach_the_server() {
     terminal.press("allow change\r");
     terminal.sees("New rule: allow change");
     let four = id_of("four");
-    let archived = lab.agent(&["archive", &four, &id_of("five")]);
+    let archived = lab.home.agent(&["archive", &four, &id_of("five")]);
     assert_eq!(archived, json!({"status": "done", "changed": 2}));
     for subject in ["four", "five"] {
         wait_moved(&mut other, subject, "INBOX", "Archive").await;
     }
-    let asked = lab.agent(&["trash", &four]);
+    let asked = lab.home.agent(&["trash", &four]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     terminal.press("A");
     terminal.sees("move to the trash");
@@ -890,7 +882,7 @@ async fn test_changes_from_keys_and_from_agents_reach_the_server() {
 
     terminal.press("gactivity\r");
     terminal.sees("approved by you");
-    let marked = lab.agent(&["mark", &id_of("one"), "--read", "false"]);
+    let marked = lab.home.agent(&["mark", &id_of("one"), "--read", "false"]);
     assert_eq!(marked["changed"], 1, "{marked}");
     terminal.sees("mark as unread: one");
     wait_on_server(&mut other, "Archive", "unread by the agent", |messages| {
@@ -915,7 +907,7 @@ async fn test_new_mail_arrives_by_itself_for_the_person_and_for_agents() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 2).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 2).then_some(())
     });
     let mut terminal = Terminal::open(lab.home.command(&[]));
     terminal.sees("Body of first");
@@ -934,12 +926,12 @@ async fn test_new_mail_arrives_by_itself_for_the_person_and_for_agents() {
     let first = on_server(&mut other, "INBOX").await;
     let first = find(&first, "first").unwrap().uid;
     other.expunge(&[first]).await.unwrap();
-    let report = lab.agent(&["sync"]);
+    let report = lab.home.agent(&["sync"]);
     for count in ["added", "removed", "updated", "failed"] {
         assert!(report[count].is_u64(), "{report}");
     }
     wait_until("the end of the deleted message", || {
-        let left = lab.agent(&["search", ""]);
+        let left = lab.home.agent(&["search", ""]);
         let subjects: Vec<&Value> = rows(&left).iter().map(|row| &row["subject"]).collect();
         (subjects == ["pushed", "second"]).then_some(())
     });
@@ -977,11 +969,11 @@ async fn test_rules_hide_mail_from_agents_by_person_or_subject() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", "in:anywhere"])).len() == 4).then_some(())
+        (rows(&lab.home.agent(&["search", "in:anywhere"])).len() == 4).then_some(())
     });
-    let found = lab.agent(&["search", "walrus"]);
+    let found = lab.home.agent(&["search", "walrus"]);
     let id = rows(&found)[0]["id"].as_str().unwrap().to_string();
-    let read = lab.agent(&["read", &id]);
+    let read = lab.home.agent(&["read", &id]);
     let file = read["items"][0]["attachments"][0]["id"]
         .as_str()
         .unwrap()
@@ -1014,9 +1006,9 @@ async fn test_rules_hide_mail_from_agents_by_person_or_subject() {
     terminal.press("deny read subject salary\r");
     terminal.sees("New rule: deny read subject salary");
 
-    assert!(rows(&lab.agent(&["search", "walrus"])).is_empty());
-    assert!(rows(&lab.agent(&["search", "salary"])).is_empty());
-    assert_eq!(rows(&lab.agent(&["search", "lunch"])).len(), 1);
+    assert!(rows(&lab.home.agent(&["search", "walrus"])).is_empty());
+    assert!(rows(&lab.home.agent(&["search", "salary"])).is_empty());
+    assert_eq!(rows(&lab.home.agent(&["search", "lunch"])).len(), 1);
     let reply = ["draft", "--reply-to", &id];
     for arguments in [&["read", &id][..], &["attachment", &file], &reply] {
         let refused = lab.home.run(arguments);
@@ -1057,7 +1049,7 @@ async fn test_false_senders_and_new_senders_wait_for_the_person() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 1).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 1).then_some(())
     });
     let mail_from = |from: &str, subject: &str, text: &str| {
         format!(
@@ -1069,7 +1061,7 @@ async fn test_false_senders_and_new_senders_wait_for_the_person() {
     let false_sender = mail_from("Ann <ann@examp1e.com>", "two", "Pay now");
     other.append("INBOX", &false_sender).await.unwrap();
     let two = wait_until("the mail of the false sender", || {
-        rows(&lab.agent(&["search", "subject:two"]))
+        rows(&lab.home.agent(&["search", "subject:two"]))
             .first()
             .cloned()
     });
@@ -1077,25 +1069,27 @@ async fn test_false_senders_and_new_senders_wait_for_the_person() {
     let newsletter = mail_from("Shop <news@shop.example>", "Sale", "Big sale");
     other.append("INBOX", &newsletter).await.unwrap();
     let news = wait_until("the newsletter", || {
-        rows(&lab.agent(&["search", "from:news"])).first().cloned()
+        rows(&lab.home.agent(&["search", "from:news"]))
+            .first()
+            .cloned()
     });
 
     assert_eq!(two["new_sender"], true, "{two}");
     let warning = two["sender_warning"].as_str().unwrap();
     assert!(warning.starts_with("this sender looks like"), "{two}");
-    let read = lab.agent(&["read", two["id"].as_str().unwrap()]);
+    let read = lab.home.agent(&["read", two["id"].as_str().unwrap()]);
     for answer in [&two, &read] {
         let text = answer.to_string();
         assert!(!text.contains("example.com, which"), "{text}");
         assert!(!text.contains("Pay now"), "{text}");
     }
-    let draft = lab.agent(&["draft", "--to", "ann@examp1e.com"]);
+    let draft = lab.home.agent(&["draft", "--to", "ann@examp1e.com"]);
     let warnings = draft["warnings"].to_string();
     assert!(
         warnings.contains("looks like somebody else whom you know"),
         "{draft}"
     );
-    let read_news = || lab.agent(&["read", news["id"].as_str().unwrap()]);
+    let read_news = || lab.home.agent(&["read", news["id"].as_str().unwrap()]);
     assert!(!read_news().to_string().contains("Big sale"));
 
     let mut terminal = Terminal::open(lab.home.command(&[]));
@@ -1188,7 +1182,7 @@ async fn test_person_adds_checks_changes_and_removes_an_account_with_the_command
         terminal.sees(result);
         assert_eq!(terminal.ends().code(), Some(code), "{answer}");
     }
-    assert_eq!(lab.agent(&["accounts"])["items"], json!([]));
+    assert_eq!(lab.home.agent(&["accounts"])["items"], json!([]));
     let left = on_server(&mut other, "INBOX").await;
     assert!(
         find(&left, "kept").is_some(),
@@ -1245,12 +1239,12 @@ async fn test_reply_to_everybody_and_forward_reach_the_right_people() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 4).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 4).then_some(())
     });
-    let found = lab.agent(&["search", "from:ann"]);
+    let found = lab.home.agent(&["search", "from:ann"]);
     let plan_id = rows(&found)[0]["id"].as_str().unwrap().to_string();
     // The found message is not the newest of its conversation.
-    let thread = lab.agent(&["read", &plan_id, "--thread"]);
+    let thread = lab.home.agent(&["read", &plan_id, "--thread"]);
     let senders: Vec<&Value> = rows(&thread).iter().map(|row| &row["from"]).collect();
     let people = [
         "Ann <ann@example.com>",
@@ -1291,7 +1285,7 @@ async fn test_reply_to_everybody_and_forward_reach_the_right_people() {
     .await;
 
     let forward = lab.draft(&["--forward", &plan_id, "--to", "carl@example.com"]);
-    let asked = lab.agent(&["send", &forward]);
+    let asked = lab.home.agent(&["send", &forward]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     terminal.sees(WAITS);
     terminal.press("A");
@@ -1337,10 +1331,10 @@ async fn test_unsubscribe_by_message_and_by_web_page_and_agents_always_ask() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 4).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 4).then_some(())
     });
     let id_of = |subject: &str| {
-        let found = lab.agent(&["search", &format!("subject:{subject}")]);
+        let found = lab.home.agent(&["search", &format!("subject:{subject}")]);
         rows(&found)[0]["id"].as_str().unwrap().to_string()
     };
 
@@ -1395,7 +1389,7 @@ async fn test_unsubscribe_by_message_and_by_web_page_and_agents_always_ask() {
     terminal.press("allow change\r");
     terminal.sees("New rule: allow change");
     // The address comes from a stranger, so the person sees it each time.
-    let asked = lab.agent(&["unsubscribe", &id_of("delta")]);
+    let asked = lab.home.agent(&["unsubscribe", &id_of("delta")]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     terminal.sees(WAITS);
     terminal.press("A");
@@ -1474,25 +1468,25 @@ async fn test_files_and_links_of_mail_for_the_person_and_for_agents() {
         .await
         .unwrap();
     wait_until("the first sync", || {
-        (rows(&lab.agent(&["search", ""])).len() == 2).then_some(())
+        (rows(&lab.home.agent(&["search", ""])).len() == 2).then_some(())
     });
 
-    let found = lab.agent(&["search", "subject:files"]);
+    let found = lab.home.agent(&["search", "subject:files"]);
     let id = rows(&found)[0]["id"].as_str().unwrap().to_string();
-    let read = lab.agent(&["read", &id]);
+    let read = lab.home.agent(&["read", &id]);
     let message = &read["items"][0];
     assert_eq!(message["links_not_shown"], 2, "{message}");
     let attachments = message["attachments"].as_array().unwrap();
     let names: Vec<&Value> = attachments.iter().map(|file| &file["filename"]).collect();
     assert_eq!(names, ["a.txt", "a.txt", "red.png"]);
     let id_of_file = |index: usize| attachments[index]["id"].as_str().unwrap().to_string();
-    let read = lab.agent(&["read", &id, "--links"]);
+    let read = lab.home.agent(&["read", &id, "--links"]);
     let links = json!([
         {"text": "paypal.com", "url": "https://evil.example/login", "named_host": "paypal.com"},
         {"text": "Help", "url": "mailto:help@a.example?subject=x"},
     ]);
     assert_eq!(read["items"][0]["links"], links, "{read}");
-    let first = lab.agent(&["attachment", &id_of_file(0)]);
+    let first = lab.home.agent(&["attachment", &id_of_file(0)]);
     assert_eq!(first["text"], "first", "{first}");
     let path = first["storage_path"].as_str().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"first");
@@ -1621,7 +1615,7 @@ async fn test_files_and_links_of_mail_for_the_person_and_for_agents() {
         "--attach",
         disk.to_str().unwrap(),
     ]);
-    let asked = lab.agent(&["send", &draft]);
+    let asked = lab.home.agent(&["send", &draft]);
     assert_eq!(asked["status"], "pending_approval", "{asked}");
     terminal.sees(WAITS);
     terminal.press("A");

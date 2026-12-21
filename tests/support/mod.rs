@@ -27,6 +27,11 @@ pub const ANSWER: Duration = Duration::from_secs(60);
 /// Passwords go to a file: the keyring of the system can ask the person.
 pub const SECRETS: &str = "[secrets]\nbackend = \"file\"\npassphrase = \"test\"\n";
 
+/// The report of the mail program that an agent waits for the person, and
+/// the report that nobody waits any more.
+pub const WAITS: &str = "\x1b]7501;state=blocked:kind=permission";
+pub const WAITS_NOT: &str = "\x1b]7501;state=clear";
+
 /// Programs that postblox starts, and the file in `calls` that their stand-ins
 /// write. No test opens a browser or changes the settings of a coding agent.
 /// macOS opens links with `open`, the other systems with `xdg-open`.
@@ -126,6 +131,18 @@ impl Home {
     pub fn run_with_input(&self, arguments: &[&str], input: &str) -> Output {
         self.try_run(arguments, input)
             .unwrap_or_else(|| panic!("postblox {arguments:?} did not end in {ANSWER:?}"))
+    }
+
+    /// A command of agents that must succeed, and its answer.
+    pub fn agent(&self, arguments: &[&str]) -> Value {
+        self.agent_with_input(arguments, "")
+    }
+
+    pub fn agent_with_input(&self, arguments: &[&str], input: &str) -> Value {
+        let output = self.run_with_input(arguments, input);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?}: {error}");
+        json_of(&output.stdout)
     }
 
     /// `None` when the command did not end in time. It is killed then.
