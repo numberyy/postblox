@@ -38,7 +38,7 @@ use ratatui::DefaultTerminal;
 use serde_json::Value;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 use self::app::{App, Call, Errand, Then};
@@ -58,13 +58,6 @@ const RETRY_TIME: Duration = Duration::from_secs(2);
 
 /// Longest wait for the last save when the program must end.
 const LAST_SAVE_TIME: Duration = Duration::from_secs(5);
-
-/// Longest time of one read of the keys. When the program ends, it waits
-/// for the read.
-const KEY_WAIT: Duration = Duration::from_millis(100);
-
-/// A read of the keys: the next input, or `None` after [`KEY_WAIT`].
-type KeyRead = JoinHandle<std::io::Result<Option<Input>>>;
 
 type Connection = (Client, mpsc::Receiver<Event>);
 
@@ -171,9 +164,7 @@ impl Program {
 
     async fn show(&mut self) -> Result<(), TuiError> {
         let mut terminal = screen()?;
-        // One read at a time, and none while the editor has the terminal:
-        // two programs that read the keys share them.
-        let mut keys: Option<KeyRead> = None;
+        let mut keys = Keys::start()?;
         let mut hang_up = signal(SignalKind::hangup())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -199,7 +190,7 @@ impl Program {
                     Errand::Editor => {
                         // A key asks for the editor: the read that brought it
                         // has ended, and the next one starts after the editor.
-                        debug_assert!(keys.is_none());
+                        debug_assert!(!keys.is_reading);
                         self.edit_text().await?;
                         // Not `clear`: it asks the terminal where the cursor
                         // is and waits for the answer.
@@ -232,16 +223,15 @@ impl Program {
 
             must_draw = true;
             let events = self.connection.as_mut().map(|(_, events)| events);
-            let read = keys.get_or_insert_with(|| tokio::task::spawn_blocking(next_input));
             tokio::select! {
-                input = read => {
-                    keys = None;
-                    match input.map_err(std::io::Error::other)?? {
-                        Some(input) => {
-                            self.app.now = Instant::now();
-                            self.take_input(input);
+                input = keys.next() => {
+                    self.app.now = Instant::now();
+                    match input? {
+                        Input::Key(key) if key.kind != KeyEventKind::Release => {
+                            self.app.on_key(key);
                         }
-                        None => must_draw = false,
+                        Input::Paste(text) => self.app.on_paste(&text),
+                        _ => {}
                     }
                 }
                 () = ended(&mut hang_up, &mut terminate, &mut interrupt) => return Ok(()),
@@ -285,14 +275,6 @@ impl Program {
                     must_draw = self.app.on_tick();
                 }
             }
-        }
-    }
-
-    fn take_input(&mut self, input: Input) {
-        match input {
-            Input::Key(key) if key.kind != KeyEventKind::Release => self.app.on_key(key),
-            Input::Paste(text) => self.app.on_paste(&text),
-            _ => {}
         }
     }
 
@@ -408,12 +390,48 @@ async fn ended(hang_up: &mut Signal, terminate: &mut Signal, interrupt: &mut Sig
     }
 }
 
-/// The next input of the terminal, or `None` when none came in [`KEY_WAIT`].
-fn next_input() -> std::io::Result<Option<Input>> {
-    if crossterm::event::poll(KEY_WAIT)? {
-        crossterm::event::read().map(Some)
-    } else {
-        Ok(None)
+/// Reads the terminal on a thread of its own, one input for each ask. Thus
+/// no read runs while the editor has the terminal: two programs that read
+/// the keys share them. A read waits without end, so it is not a task of the
+/// runtime, which waits for its tasks when it ends.
+struct Keys {
+    asks: std::sync::mpsc::SyncSender<()>,
+    inputs: mpsc::Receiver<std::io::Result<Input>>,
+    /// An ask went out and its input has not come.
+    is_reading: bool,
+}
+
+impl Keys {
+    fn start() -> std::io::Result<Self> {
+        let (asks, asked) = std::sync::mpsc::sync_channel(1);
+        let (sender, inputs) = mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("keys".to_owned())
+            .spawn(move || {
+                while asked.recv().is_ok() {
+                    if sender.blocking_send(crossterm::event::read()).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            asks,
+            inputs,
+            is_reading: false,
+        })
+    }
+
+    /// The next input. When the wait stops early, the read goes on, and the
+    /// next call gets its input.
+    async fn next(&mut self) -> std::io::Result<Input> {
+        let ended = || std::io::Error::other("the reader of the terminal ended");
+        if !self.is_reading {
+            self.asks.send(()).map_err(|_| ended())?;
+            self.is_reading = true;
+        }
+        let input = self.inputs.recv().await.ok_or_else(ended)?;
+        self.is_reading = false;
+        input
     }
 }
 
