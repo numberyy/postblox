@@ -65,6 +65,8 @@ release.
   not each message with its text.
 - A search takes a quarter to a third less time. SQLite maps up to 256 MiB of
   the database file into memory.
+- The SQLite in the program is built for speed, not for size. Lists and
+  searches take about a sixth less time, and the program is 1 MB larger.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

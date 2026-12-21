@@ -110,3 +110,8 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# Most of the time of a request is in the bundled SQLite. With "z" its build
+# script compiles it with -Os.
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
