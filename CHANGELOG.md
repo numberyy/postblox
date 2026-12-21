@@ -67,6 +67,8 @@ release.
   the database file into memory.
 - The SQLite in the program is built for speed, not for size. Lists and
   searches take about a sixth less time, and the program is 1 MB larger.
+- A search finds the copies of a message in other folders, such as All Mail of
+  Gmail, in an index only. It takes about a seventh less time.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

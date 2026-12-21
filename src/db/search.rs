@@ -556,12 +556,12 @@ mod tests {
             }
         }
 
-        async fn add(&mut self, subject: &str, change: impl FnOnce(&mut NewMessage)) {
+        async fn add(&mut self, subject: &str, change: impl FnOnce(&mut NewMessage)) -> MessageId {
             self.uid += 1;
             let mut message = test_message(self.account, self.inbox, self.uid);
             message.subject = Some(subject.into());
             change(&mut message);
-            messages::create(&self.pool, &message).await.unwrap();
+            messages::create(&self.pool, &message).await.unwrap()
         }
 
         async fn find(&self, text: &str) -> Vec<String> {
@@ -714,6 +714,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_search_check_for_a_better_copy_reads_only_the_copies_index() {
+        let pool = test_pool().await;
+        let mut sql = QueryBuilder::new("EXPLAIN QUERY PLAN SELECT m.id FROM ");
+        push_matches(&mut sql, &Query::parse("invoice").unwrap());
+        let plan: Vec<(i64, i64, i64, String)> =
+            sql.build_query_as().fetch_all(&pool).await.unwrap();
+        let index = "SEARCH o USING COVERING INDEX idx_messages_copies";
+        assert!(plan.iter().any(|row| row.3.contains(index)), "{plan:#?}");
+    }
+
+    #[tokio::test]
     async fn test_search_lists_two_messages_of_one_folder_with_the_same_message_id() {
         let mut mailbox = Mailbox::new().await;
         for subject in ["scan 1", "scan 2"] {
@@ -731,10 +742,8 @@ mod tests {
             ("picture", AttachmentDisposition::Inline),
             ("file", AttachmentDisposition::Attachment),
         ] {
-            mailbox.add(subject, |_| {}).await;
-            let messages = messages::ids_of_account(&mailbox.pool, mailbox.account);
             let file = NewAttachment {
-                message_id: *messages.await.unwrap().last().unwrap(),
+                message_id: mailbox.add(subject, |_| {}).await,
                 filename: "f".into(),
                 content_type: "image/png".into(),
                 content_id: None,
