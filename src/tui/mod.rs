@@ -193,6 +193,11 @@ impl Program {
                     Errand::Editor => {
                         // Otherwise both programs read the keys.
                         drop(input);
+                        // The drop wakes the shared reader of crossterm. When
+                        // nothing reads at that time, the next stream gets that
+                        // wake together with the next key, stops at the wake
+                        // and loses the key until one more key comes.
+                        crossterm::event::poll(Duration::ZERO)?;
                         self.edit_text().await?;
                         input = EventStream::new();
                         // Not `clear`: it asks the terminal where the cursor

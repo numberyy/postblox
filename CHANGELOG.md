@@ -63,6 +63,8 @@ release.
 
 ### Fixed
 
+- The first key after the editor of the mail program did nothing until one more
+  key came.
 - Reading mail into postblox marked it as read on the server.
 - Tools that answer with a list failed in Claude Code.
 - A search result could open another message, and the reply went to its sender.
