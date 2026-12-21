@@ -455,6 +455,19 @@ impl Terminal {
         }
     }
 
+    /// Wait until a row of the screen is `text`, also when the output drew it
+    /// before the last found text: a check of what the screen shows, not of
+    /// what changed.
+    #[allow(dead_code, reason = "the tests with a mail server do not use it")]
+    pub fn shows_row(&mut self, text: &str) {
+        let is_shown = self.wait(Instant::now() + WAIT, |terminal| {
+            terminal.screen.has_row(text).then_some(0)
+        });
+        if !is_shown {
+            panic!("no row '{text}' on the screen:\n{}", self.screen);
+        }
+    }
+
     /// The end in `seen` of the first `text`. The program draws only the cells
     /// that changed, so a text on the screen whose cells `seen` drew only in
     /// part also counts. Reports to the terminal are only in the output.
@@ -659,6 +672,13 @@ impl Screen {
 
     /// The end of the earliest drawing of `text` in a row that output after
     /// `since` drew at least in part.
+    fn has_row(&self, text: &str) -> bool {
+        self.rows.iter().any(|row| {
+            let line: String = row.iter().filter_map(|cell| cell.0).collect();
+            line.trim() == text
+        })
+    }
+
     fn find(&self, text: &str, since: usize) -> Option<usize> {
         let wanted: Vec<char> = text.chars().collect();
         let mut earliest = None;

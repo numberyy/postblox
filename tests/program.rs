@@ -440,8 +440,8 @@ async fn test_deny_rules_from_the_rules_page_stop_an_agent_until_they_are_delete
         terminal.press(&format!("{rule}\r"));
         terminal.sees(&format!("New rule: {rule}"));
         // The list shows the rule at its next load, and d deletes what it
-        // shows.
-        terminal.sees(rule);
+        // shows. That load can come in the drawing of "New rule".
+        terminal.shows_row(rule);
     }
     let evil = ["draft", "--to", "x@evil.example", "--subject", "Evil"];
     assert_denied(&home, &evil);
