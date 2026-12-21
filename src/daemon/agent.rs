@@ -320,12 +320,12 @@ impl Daemon {
         limit: i64,
         offset: i64,
     ) -> Result<Value, RpcError> {
-        let accounts = self.accounts(caller, account).await?;
+        let sight = self.sight(caller).await?;
+        let accounts = sight.accounts_named(account)?;
         let has_many = accounts.len() > 1;
         let mut query = Query::parse(query).map_err(RpcError::bad_args)?;
         query.accounts = Some(accounts.iter().map(|account| account.id).collect());
         let limit = limit.clamp(1, MAX_ROWS);
-        let sight = self.sight(caller).await?;
         let (mut hits, is_complete) = match sight.has_gaps() {
             true => self.visible_hits(&sight, &query, limit + 1, offset).await?,
             false => {
