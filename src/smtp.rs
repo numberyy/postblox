@@ -431,12 +431,16 @@ mod tests {
     /// An answer that closes the connection instead.
     const HANG_UP: &str = "";
 
-    /// Plays a server with these answers to AUTH, RCPT and the content.
+    /// No answer: the connection stays open and the server reads on.
+    const SILENT: &str = "(silent)";
+
+    /// Plays a server with these answers to AUTH, RCPT, the content and QUIT.
     async fn serve(
         listener: TcpListener,
         auth: &'static str,
         rcpt: &'static str,
         end: &'static str,
+        quit: &'static str,
     ) {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
@@ -459,11 +463,14 @@ mod tests {
                     }
                     end
                 }
-                "QUIT" => "221 bye",
+                "QUIT" => quit,
                 _ => "250 ok",
             };
             if answer == HANG_UP {
                 return;
+            }
+            if answer == SILENT {
+                continue;
             }
             stream
                 .write_all(format!("{answer}\r\n").as_bytes())
@@ -476,11 +483,12 @@ mod tests {
         auth: &'static str,
         rcpt: &'static str,
         end: &'static str,
+        quit: &'static str,
         recipients: &[&str],
     ) -> Result<(), SmtpError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(serve(listener, auth, rcpt, end));
+        let server = tokio::spawn(serve(listener, auth, rcpt, end, quit));
         let result = LiveSubmitter
             .submit(Submission {
                 server: MailServer {
@@ -501,34 +509,35 @@ mod tests {
     }
 
     const OK: &str = "250 queued";
+    const BYE: &str = "221 bye";
     const TO: &[&str] = &["you@example.com"];
 
     #[tokio::test]
     async fn test_submit_accepted_returns_ok() {
-        assert_eq!(submit("235 ok", "250 ok", OK, TO).await, Ok(()));
+        assert_eq!(submit("235 ok", "250 ok", OK, BYE, TO).await, Ok(()));
     }
 
     #[tokio::test]
     async fn test_submit_wrong_password_returns_auth() {
-        let result = submit("535 no", "250 ok", OK, TO).await;
+        let result = submit("535 no", "250 ok", OK, BYE, TO).await;
         assert!(matches!(result, Err(SmtpError::Auth(_))), "{result:?}");
     }
 
     #[tokio::test]
     async fn test_submit_refused_recipient_was_not_sent() {
-        let result = submit("235 ok", "550 unknown user", OK, TO).await;
+        let result = submit("235 ok", "550 unknown user", OK, BYE, TO).await;
         assert!(matches!(result, Err(SmtpError::Rejected(_))), "{result:?}");
-        let result = submit("235 ok", "451 later", OK, TO).await;
+        let result = submit("235 ok", "451 later", OK, BYE, TO).await;
         assert!(matches!(result, Err(SmtpError::Transient(_))), "{result:?}");
     }
 
     #[tokio::test]
     async fn test_submit_connection_lost_after_the_content_is_unknown() {
         for end in [HANG_UP, "354 what"] {
-            let result = submit("235 ok", "250 ok", end, TO).await;
+            let result = submit("235 ok", "250 ok", end, BYE, TO).await;
             assert!(matches!(result, Err(SmtpError::Unknown(_))), "{result:?}");
         }
-        let refused = submit("235 ok", "250 ok", "554 spam", TO).await;
+        let refused = submit("235 ok", "250 ok", "554 spam", BYE, TO).await;
         assert!(
             matches!(refused, Err(SmtpError::Rejected(_))),
             "{refused:?}"
@@ -537,13 +546,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_submit_connection_lost_before_the_content_was_not_sent() {
-        let result = submit("235 ok", HANG_UP, OK, TO).await;
+        let result = submit("235 ok", HANG_UP, OK, BYE, TO).await;
         assert!(matches!(result, Err(SmtpError::Transient(_))), "{result:?}");
     }
 
     #[tokio::test]
     async fn test_submit_address_that_the_server_can_not_take_is_refused() {
-        let result = submit("235 ok", "250 ok", OK, &["jörg@example.com"]).await;
+        let result = submit("235 ok", "250 ok", OK, BYE, &["jörg@example.com"]).await;
         assert!(
             matches!(result, Err(SmtpError::InvalidRequest(_))),
             "{result:?}"
@@ -553,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn test_submit_without_or_with_bad_recipients_is_refused() {
         for recipients in [&[][..], &["not an address"][..]] {
-            let result = submit("235 ok", "250 ok", OK, recipients).await;
+            let result = submit("235 ok", "250 ok", OK, BYE, recipients).await;
             assert!(matches!(result, Err(SmtpError::InvalidRequest(_))));
         }
     }
@@ -606,16 +615,28 @@ mod tests {
         assert!(text.contains("502 not here"), "{text}");
     }
 
+    /// Longer than [`close`] waits for the answer to QUIT, and much shorter
+    /// than [`STALL_TIMEOUT`].
+    const QUIT_LIMIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn test_submit_server_that_does_not_answer_quit_ends_after_a_while() {
+        let sent = submit("235 ok", "250 ok", OK, SILENT, TO);
+        assert_eq!(tokio::time::timeout(QUIT_LIMIT, sent).await, Ok(Ok(())));
+    }
+
+    #[tokio::test]
+    async fn test_submit_wrong_password_and_no_answer_to_quit_ends_after_a_while() {
+        let refused = submit("535 no", "250 ok", OK, SILENT, TO);
+        let result = tokio::time::timeout(QUIT_LIMIT, refused).await;
+        assert!(matches!(result, Ok(Err(SmtpError::Auth(_)))), "{result:?}");
+    }
+
     #[tokio::test]
     async fn test_check_server_that_does_not_answer_quit_ends_after_a_while() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let answers = b"220 test\r\n250-test\r\n250 AUTH PLAIN\r\n235 ok\r\n";
-            stream.write_all(answers).await.unwrap();
-            std::future::pending::<()>().await;
-        });
+        let server = tokio::spawn(serve(listener, "235 ok", "250 ok", OK, SILENT));
         let target = MailServer {
             host: "127.0.0.1".into(),
             port,
@@ -624,7 +645,7 @@ mod tests {
         };
         let password = MailCredential::Password("secret".to_string().into());
         let check = LiveSubmitter.check(&target, "me", &password);
-        let result = tokio::time::timeout(Duration::from_secs(10), check).await;
+        let result = tokio::time::timeout(QUIT_LIMIT, check).await;
         server.abort();
         assert_eq!(result, Ok(Ok(())));
     }
