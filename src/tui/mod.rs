@@ -197,11 +197,9 @@ impl Program {
                     Errand::Open(what) => self.open_outside(&what),
                     Errand::ReadPicture(path) => self.wanted = Some(path),
                     Errand::Editor => {
-                        if let Some(read) = keys.take() {
-                            if let Some(input) = finished(read).await? {
-                                self.take_input(input);
-                            }
-                        }
+                        // A key asks for the editor: the read that brought it
+                        // has ended, and the next one starts after the editor.
+                        debug_assert!(keys.is_none());
                         self.edit_text().await?;
                         // Not `clear`: it asks the terminal where the cursor
                         // is and waits for the answer.
@@ -417,11 +415,6 @@ fn next_input() -> std::io::Result<Option<Input>> {
     } else {
         Ok(None)
     }
-}
-
-/// The input of a read that runs.
-async fn finished(read: KeyRead) -> std::io::Result<Option<Input>> {
-    read.await.map_err(std::io::Error::other)?
 }
 
 /// The next event, or never when there is no connection.
