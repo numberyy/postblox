@@ -29,6 +29,9 @@ pub struct State {
     pub fetches: u32,
     /// Number of `SELECT` commands so far.
     pub selects: u32,
+    /// Number of waits for changes so far. A wait costs a live server three
+    /// round trips: `NOOP`, `IDLE` and `DONE`.
+    pub idles: u32,
     /// A message that arrives in the same folder during the next `FETCH`.
     /// Sessions that wait do not hear of it.
     pub arrives_during_fetch: Option<Vec<u8>>,
@@ -154,6 +157,7 @@ impl FakeServer {
                 logins: 0,
                 fetches: 0,
                 selects: 0,
+                idles: 0,
                 arrives_during_fetch: None,
                 undelivered: HashSet::new(),
                 refuses_changes: false,
@@ -354,6 +358,7 @@ impl ImapSession for Session {
     ) -> Result<IdleOutcome, ImapError> {
         // A real server reports only changes of the selected folder.
         assert_eq!(self.selected, "INBOX", "BUG: idle with another folder");
+        self.server.state().idles += 1;
         let outcome = tokio::select! {
             biased;
             _ = wake => IdleOutcome::Woken,

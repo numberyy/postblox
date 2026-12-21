@@ -765,6 +765,35 @@ async fn test_command_during_a_long_download_leaves_the_download_in_its_folder()
 }
 
 #[tokio::test]
+async fn test_commands_one_after_another_do_not_wait_for_changes_between_them() {
+    let lab = Lab::new().await;
+    lab.server.state().deliver("INBOX", mail("1@x", "", ""));
+    lab.start().await;
+    let ids = vec![lab.message("INBOX", 1).await.head.id];
+    let before = lab.server.state().idles;
+    for n in 0..5 {
+        let seen = vec!["\\Seen".to_string()];
+        let (add, remove) = match n % 2 {
+            0 => (seen, vec![]),
+            _ => (vec![], seen),
+        };
+        let ids = ids.clone();
+        lab.request(|reply| Command::SetFlags {
+            ids,
+            add,
+            remove,
+            reply,
+        })
+        .await
+        .unwrap();
+    }
+    lab.settle().await;
+    // Each command came while the task compared the inbox after the one
+    // before, so only the last request is followed by a wait.
+    assert_eq!(lab.server.state().idles - before, 1);
+}
+
+#[tokio::test]
 async fn test_reply_that_is_downloaded_first_is_in_the_same_thread() {
     let lab = Lab::new().await;
     {

@@ -296,8 +296,12 @@ impl AccountTask {
 
             let next_full_pass = *next_full_pass
                 .get_or_insert_with(|| Instant::now() + self.config.full_pass_interval);
-            let mut command = None;
-            let outcome = {
+            // A command that came during the comparison of the inbox runs
+            // first. The inbox is compared again after it.
+            let mut command = self.commands.try_recv().ok();
+            let outcome = if command.is_some() {
+                Ok(IdleOutcome::Woken)
+            } else {
                 let timeout = next_full_pass.saturating_duration_since(Instant::now());
                 let wake = async { command = self.commands.recv().await };
                 tokio::pin!(wake);

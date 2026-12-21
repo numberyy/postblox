@@ -80,6 +80,9 @@ release.
   with one query, not with two for each `Message-ID` that the message names.
 - A long download opens its folder on the server one time, not again for each
   100 messages. It opens it again only after a change that you asked for.
+- Changes that you make one after another, such as an archive of five messages,
+  go to the server sooner. The account does not wait for news of the server
+  between them, which cost three round trips.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed
