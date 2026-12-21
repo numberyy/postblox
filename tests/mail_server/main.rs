@@ -11,7 +11,7 @@ use postblox::auth::MailCredential;
 use postblox::db::{accounts::NewAccount, search::SearchHit};
 use postblox::imap::{FetchedMessage, ImapConnector, ImapSession, LiveConnector};
 use postblox::ipc::{Client, ClientError};
-use postblox::models::{Account, AuthKind, TransportSecurity};
+use postblox::models::{Account, AuditEntry, AuthKind, TransportSecurity};
 use postblox::net::MailServer;
 use postblox::ops::{Credential, Op, Role};
 use rustix::process::{kill_process, Pid, Signal};
@@ -1127,4 +1127,507 @@ async fn test_false_senders_and_new_senders_wait_for_the_person() {
     })
     .await;
     other.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_person_adds_checks_changes_and_removes_an_account_with_the_commands() {
+    let servers = Servers::from_environment();
+    // The check of a new account signs in to both servers.
+    let smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "signin@example.com";
+    let mut other = servers.other_client(user).await;
+    other.append("INBOX", &mail("kept")).await.unwrap();
+    let lab = Lab::new(user, "").await;
+    let imap = format!("{}:{}:tls", servers.imap.host, servers.imap.port);
+    let outgoing = format!("{}:{}:tls", smtp.address.host, smtp.address.port);
+    let fingerprint = servers.imap.tls_fingerprint.clone().unwrap();
+    let add = [
+        "account",
+        "add",
+        user,
+        "--name",
+        "Zoë",
+        "--imap",
+        &imap,
+        "--smtp",
+        &outgoing,
+        "--fingerprint",
+        &fingerprint,
+    ];
+    // The command reads the password from the terminal, not from its input.
+    let sign_in = |arguments: &[&str], password: &str| {
+        let mut terminal = Terminal::open(lab.home.command(arguments));
+        terminal.sees("Password (not shown): ");
+        terminal.press(&format!("{password}\r"));
+        terminal
+    };
+
+    let mut terminal = sign_in(&add, "wrong");
+    terminal.sees("did not accept");
+    terminal.sees("Use the password.");
+    assert_eq!(terminal.ends().code(), Some(1));
+    let mut terminal = sign_in(&add, "pass");
+    terminal.sees(&format!("{user} is ready"));
+    assert!(terminal.ends().success());
+    let doctor = lab.home.run(&["doctor"]);
+    let report = String::from_utf8_lossy(&doctor.stdout);
+    assert!(doctor.status.success(), "{report}");
+    assert!(
+        report.contains(&format!("ok    {user}: synced")),
+        "{report}"
+    );
+    let mut terminal = sign_in(&["account", "password", user], "pass");
+    terminal.sees(&format!("{user} has a new sign-in."));
+    assert!(terminal.ends().success());
+
+    for (answer, result, code) in [("no", "nothing was removed", 1), ("yes", "is removed", 0)] {
+        let mut terminal = Terminal::open(lab.home.command(&["account", "remove", user]));
+        terminal.sees("Type yes: ");
+        terminal.press(&format!("{answer}\r"));
+        terminal.sees(result);
+        assert_eq!(terminal.ends().code(), Some(code), "{answer}");
+    }
+    assert_eq!(lab.agent(&["accounts"])["items"], json!([]));
+    let left = on_server(&mut other, "INBOX").await;
+    assert!(
+        find(&left, "kept").is_some(),
+        "the mail on the server is gone"
+    );
+    other.logout().await;
+}
+
+/// The bytes of the files of a sent message, by name.
+fn files_of(message: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let parsed = postblox::mail::parser::parse(message).unwrap();
+    let files = parsed.attachments.into_iter();
+    files.map(|file| (file.filename, file.data)).collect()
+}
+
+fn file(name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    (name.into(), bytes.into())
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_reply_to_everybody_and_forward_reach_the_right_people() {
+    let servers = Servers::from_environment();
+    let mut smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "answer@example.com";
+    let head = |id: &str, from: &str, subject: &str, hour: u8| {
+        format!(
+            "Message-ID: <{id}@example.com>\r\nFrom: {from}\r\nTo: {user}\r\n\
+             Subject: {subject}\r\nDate: Sun, 20 Dec 2026 {hour:02}:00:00 +0000\r\n"
+        )
+    };
+    let plan = head("plan", "Ann <ann@example.com>", "Plan", 9)
+        + "Cc: Bob <bob@example.com>\r\nMIME-Version: 1.0\r\n\
+           Content-Type: multipart/mixed; boundary=\"part\"\r\n\r\n\
+           --part\r\nContent-Type: text/plain\r\n\r\nHere is the budget.\r\n\
+           --part\r\nContent-Type: text/plain; name=\"plan.txt\"\r\n\
+           Content-Disposition: attachment; filename=\"plan.txt\"\r\n\r\nsteps\r\n--part--\r\n";
+    // Newer messages of the conversation from other people: a reply to them
+    // would go to other addresses.
+    let carl = head("carl", "Carl <carl@example.com>", "Re: Plan", 10)
+        + "In-Reply-To: <plan@example.com>\r\nReferences: <plan@example.com>\r\n\r\nFine.\r\n";
+    let dave = head("dave", "Dave <dave@example.com>", "Re: Plan", 11)
+        + "In-Reply-To: <carl@example.com>\r\n\
+           References: <plan@example.com> <carl@example.com>\r\n\r\nMe too.\r\n";
+    // The newest message that the search finds, in another conversation.
+    let other_budget =
+        head("budget", "Eve <eve@example.com>", "Numbers", 12) + "\r\nThe budget is late.\r\n";
+    let mut other = servers.other_client(user).await;
+    for message in [&plan, &carl, &dave, &other_budget] {
+        other.append("INBOX", message.as_bytes()).await.unwrap();
+    }
+    let lab = Lab::new(user, AT_ONCE).await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 4).then_some(())
+    });
+    let found = lab.agent(&["search", "from:ann"]);
+    let plan_id = rows(&found)[0]["id"].as_str().unwrap().to_string();
+    // The found message is not the newest of its conversation.
+    let thread = lab.agent(&["read", &plan_id, "--thread"]);
+    let senders: Vec<&Value> = rows(&thread).iter().map(|row| &row["from"]).collect();
+    let people = [
+        "Ann <ann@example.com>",
+        "Carl <carl@example.com>",
+        "Dave <dave@example.com>",
+    ];
+    assert_eq!(senders, people, "{thread}");
+
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Numbers");
+    search(&mut terminal, "budget");
+    terminal.sees_all(&["[INBOX] Numbers", "[INBOX] Plan"]);
+    terminal.press("j\r");
+    // The list shows the start of the text too, but only an open message its
+    // head. Before that, R answers the row of the list.
+    terminal.sees(&format!("To     {user}"));
+    terminal.press("R");
+    terminal.sees("Subject  Re: Plan");
+    // The cursor is above the quote of the original.
+    terminal.press("Yes.\x18");
+    terminal.sees("Send to 2 addresses: ann@example.com, bob@example.com?");
+    terminal.press_until("y", "Sending");
+    let sent = smtp.received().await;
+    assert_eq!(sent.from, user);
+    assert_eq!(sent.to, ["ann@example.com", "bob@example.com"]);
+    let reply = postblox::mail::parser::parse(&sent.data).unwrap();
+    assert_eq!(reply.in_reply_to.as_deref(), Some("plan@example.com"));
+    assert_eq!(reply.subject.as_deref(), Some("Re: Plan"));
+    let text = reply.text_body.unwrap_or_default();
+    assert!(text.starts_with("Yes."), "{text}");
+    wait_on_server(&mut other, "INBOX", "the mark of the answer", |messages| {
+        find(messages, "Plan").is_some_and(|plan| has_flag(plan, "\\Answered"))
+    })
+    .await;
+    wait_on_server(&mut other, "Sent", "the copy in Sent", |messages| {
+        find(messages, "Re: Plan").is_some()
+    })
+    .await;
+
+    let forward = lab.draft(&["--forward", &plan_id, "--to", "carl@example.com"]);
+    let asked = lab.agent(&["send", &forward]);
+    assert_eq!(asked["status"], "pending_approval", "{asked}");
+    terminal.sees(WAITS);
+    terminal.press("A");
+    terminal.sees("To       carl@example.com");
+    terminal.press_until("y", "Approved");
+    let sent = smtp.received().await;
+    assert_eq!(sent.to, ["carl@example.com"]);
+    assert_eq!(files_of(&sent.data), [file("plan.txt", b"steps")]);
+    other.logout().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_unsubscribe_by_message_and_by_web_page_and_agents_always_ask() {
+    let servers = Servers::from_environment();
+    let mut smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "lists@example.com";
+    let letter = |subject: &str, from: &str, list: &str| {
+        format!(
+            "Message-ID: <{subject}@example.com>\r\nFrom: {from}\r\nTo: {user}\r\n\
+             Subject: {subject}\r\nDate: Sun, 20 Dec 2026 10:00:00 +0000\r\n{list}\r\n\
+             Letter {subject}\r\n"
+        )
+    };
+    let by_mail = "List-Unsubscribe: <mailto:out@a.example?subject=stop&body=id%3D7>\r\n";
+    let alpha = letter("Alpha", "News <news@a.example>", by_mail);
+    let delta = letter("Delta", "News <news@a.example>", by_mail);
+    let by_page = "List-Unsubscribe: <https://a.example/page>\r\n";
+    let beta = letter("Beta", "Page <news@b.example>", by_page);
+    // Only a signature that covers the promise of one request counts.
+    let one_click = "List-Unsubscribe: <https://shop.example/u>\r\n\
+                     List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                     DKIM-Signature: v=1; d=shop.example; \
+                     h=From:List-Unsubscribe:List-Unsubscribe-Post; b=x\r\n";
+    let gamma = letter("Gamma", "Shop <news@shop.example>", one_click);
+    let mut other = servers.other_client(user).await;
+    for message in [&alpha, &delta, &beta, &gamma] {
+        other.append("INBOX", message.as_bytes()).await.unwrap();
+    }
+    other.logout().await;
+    let lab = Lab::new(user, AT_ONCE).await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 4).then_some(())
+    });
+    let id_of = |subject: &str| {
+        let found = lab.agent(&["search", &format!("subject:{subject}")]);
+        rows(&found)[0]["id"].as_str().unwrap().to_string()
+    };
+
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Alpha");
+    search(&mut terminal, "subject:alpha");
+    terminal.sees("[INBOX] Alpha");
+    terminal.press("\r");
+    terminal.sees(&format!("To     {user}"));
+    terminal.press("U");
+    terminal.sees_all(&[
+        "Unsubscribe from news@a.example?",
+        "It sends a message to out@a.example: stop id=7",
+    ]);
+    terminal.press_until("y", "You asked the list to stop");
+    let sent = smtp.received().await;
+    assert_eq!(sent.from, user);
+    assert_eq!(sent.to, ["out@a.example"]);
+    let message = postblox::mail::parser::parse(&sent.data).unwrap();
+    assert_eq!(message.subject.as_deref(), Some("stop"));
+    assert_eq!(message.text_body.as_deref().map(str::trim), Some("id=7"));
+
+    search(&mut terminal, "subject:beta");
+    terminal.sees("[INBOX] Beta");
+    terminal.press("\r");
+    terminal.sees(&format!("To     {user}"));
+    terminal.press("U");
+    terminal.sees_all(&[
+        "news@b.example has only a web page for this. Open it in the browser?",
+        "https://a.example/page",
+    ]);
+    terminal.press_until("y", "Opening it in another program");
+    wait_until("the browser", || {
+        (lab.home.calls("open") == "https://a.example/page\n").then_some(())
+    });
+
+    search(&mut terminal, "subject:gamma");
+    terminal.sees("[INBOX] Gamma");
+    terminal.press("\r");
+    terminal.sees(&format!("To     {user}"));
+    terminal.press("U");
+    terminal.sees_all(&[
+        "Unsubscribe from news@shop.example?",
+        "It sends one request to https://shop.example/u",
+    ]);
+    terminal.press("n");
+
+    terminal.press("grules\r");
+    terminal.sees("There are no rules.");
+    terminal.press("a");
+    terminal.sees("New rule for agents");
+    terminal.press("allow change\r");
+    terminal.sees("New rule: allow change");
+    // The address comes from a stranger, so the person sees it each time.
+    let asked = lab.agent(&["unsubscribe", &id_of("delta")]);
+    assert_eq!(asked["status"], "pending_approval", "{asked}");
+    terminal.sees(WAITS);
+    terminal.press("A");
+    terminal.sees("unsubscribe from news@a.example");
+    terminal.press("a");
+    terminal.sees("Each unsubscribe needs your approval");
+    terminal.press_until("y", "Approved");
+    let sent = smtp.received().await;
+    assert_eq!(sent.to, ["out@a.example"]);
+    let page_only = lab.home.run(&["unsubscribe", &id_of("beta")]);
+    assert_eq!(page_only.status.code(), Some(5));
+    assert_eq!(json_of(&page_only.stderr)["error"]["code"], "refused");
+
+    let done: Vec<AuditEntry> = lab.owner.call(&Op::AuditList { limit: 100 }).await.unwrap();
+    let unsubscribed: Vec<Option<String>> = done
+        .into_iter()
+        .filter(|entry| entry.action == "message.unsubscribe")
+        .map(|entry| entry.target)
+        .collect();
+    assert!(
+        unsubscribed.contains(&Some(id_of("alpha"))),
+        "{unsubscribed:?}"
+    );
+    assert!(
+        !unsubscribed.contains(&Some(id_of("gamma"))),
+        "{unsubscribed:?}"
+    );
+    assert!(smtp.messages.try_recv().is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs Dovecot: just test-mail-server"]
+async fn test_files_and_links_of_mail_for_the_person_and_for_agents() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let servers = Servers::from_environment();
+    let mut smtp = smtp::start(&servers, TransportSecurity::Tls, AfterData::Take);
+    let user = "files@example.com";
+    let mut red = std::io::Cursor::new(Vec::new());
+    let picture = image::RgbImage::from_pixel(40, 20, image::Rgb([200, 30, 30]));
+    picture.write_to(&mut red, image::ImageFormat::Png).unwrap();
+    let red = red.into_inner();
+    let part = |name: &str, kind: &str| {
+        format!(
+            "--mixed\r\nContent-Type: {kind}; name=\"{name}\"\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n"
+        )
+    };
+    // The plain text shows one address. The HTML also has a link whose words
+    // name another site, a link to a mail address, and a link that it hides.
+    let files = format!(
+        "Message-ID: <files@example.com>\r\nFrom: Bob <bob@example.com>\r\nTo: {user}\r\n\
+         Subject: Files\r\nDate: Sun, 20 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"mixed\"\r\n\r\n\
+         --mixed\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+         --alt\r\nContent-Type: text/plain\r\n\r\nSee https://a.example/x for the files.\r\n\
+         --alt\r\nContent-Type: text/html\r\n\r\n\
+         <p>Sign in at <a href=\"https://evil.example/login\">paypal.com</a>.</p>\
+         <p style=\"display:none\"><a href=\"https://hidden.example/\">secret</a></p>\
+         <p>See https://a.example/x or ask \
+         <a href=\"mailto:help@a.example?subject=x\">Help</a>.</p>\r\n--alt--\r\n\
+         {}\r\nfirst\r\n{}\r\nsecond\r\n{}Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --mixed--\r\n",
+        part("a.txt", "text/plain"),
+        part("a.txt", "text/plain"),
+        part("red.png", "image/png"),
+        STANDARD.encode(&red),
+    );
+    let mut other = servers.other_client(user).await;
+    for message in [files.as_bytes(), &mail("plain")] {
+        other.append("INBOX", message).await.unwrap();
+    }
+    other.logout().await;
+    let lab = Lab::new(user, AT_ONCE).await;
+    lab.add(lab.account(&servers.imap, &smtp.address), "pass")
+        .await
+        .unwrap();
+    wait_until("the first sync", || {
+        (rows(&lab.agent(&["search", ""])).len() == 2).then_some(())
+    });
+
+    let found = lab.agent(&["search", "subject:files"]);
+    let id = rows(&found)[0]["id"].as_str().unwrap().to_string();
+    let read = lab.agent(&["read", &id]);
+    let message = &read["items"][0];
+    assert_eq!(message["links_not_shown"], 2, "{message}");
+    let attachments = message["attachments"].as_array().unwrap();
+    let names: Vec<&Value> = attachments.iter().map(|file| &file["filename"]).collect();
+    assert_eq!(names, ["a.txt", "a.txt", "red.png"]);
+    let id_of_file = |index: usize| attachments[index]["id"].as_str().unwrap().to_string();
+    let read = lab.agent(&["read", &id, "--links"]);
+    let links = json!([
+        {"text": "paypal.com", "url": "https://evil.example/login", "named_host": "paypal.com"},
+        {"text": "Help", "url": "mailto:help@a.example?subject=x"},
+    ]);
+    assert_eq!(read["items"][0]["links"], links, "{read}");
+    let first = lab.agent(&["attachment", &id_of_file(0)]);
+    assert_eq!(first["text"], "first", "{first}");
+    let path = first["storage_path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"first");
+    let mut mcp = Agent::new(&lab.home);
+    let answer = mcp.call("attachment", json!({"id": id_of_file(2)}));
+    let content = answer["content"].as_array().unwrap();
+    let shown = content.iter().find(|part| part["type"] == "image");
+    let shown = shown.unwrap_or_else(|| panic!("no picture in {answer}"));
+    assert_eq!(shown["mimeType"], "image/png");
+    let bytes = STANDARD.decode(shown["data"].as_str().unwrap()).unwrap();
+    let shown = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((shown.width(), shown.height()), (40, 20));
+
+    let saved = lab.home.path().join("saved");
+    std::fs::create_dir(&saved).unwrap();
+    let saved_files = || {
+        let mut names: Vec<String> = std::fs::read_dir(&saved)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let bytes_of = |name: &str| std::fs::read(saved.join(name)).unwrap();
+    let mut terminal = Terminal::open(lab.home.command(&[]));
+    terminal.sees("Files");
+    search(&mut terminal, "subject:files");
+    terminal.sees("[INBOX] Files");
+    terminal.press("\r");
+    terminal.sees("Links  3  open: l");
+    terminal.press("o");
+    terminal.sees("Type a part of the name");
+    terminal.press("\r");
+    terminal.sees("1 of 3  a.txt");
+    terminal.sees("first");
+    terminal.press("n");
+    terminal.sees("2 of 3  a.txt");
+    terminal.sees("second");
+    // The path in the question is the folder of the person: replace it.
+    let save_all = format!("S\x15{}\r", saved.display());
+    terminal.press(&save_all);
+    terminal.sees("Saved 3 files");
+    assert_eq!(saved_files(), ["a (2).txt", "a.txt", "red.png"]);
+    assert_eq!(bytes_of("a.txt"), b"first");
+    assert_eq!(bytes_of("a (2).txt"), b"second");
+    assert_eq!(bytes_of("red.png"), red);
+    // The second copy has free names. Its notice is the same as the first,
+    // and the files are written one after the other.
+    terminal.press(&save_all);
+    let copies = [b"first".to_vec(), b"second".to_vec(), red.clone()];
+    wait_until("the second copies", || {
+        let names = ["a (3).txt", "a (4).txt", "red (2).png"];
+        let bytes = names.map(|name| std::fs::read(saved.join(name)).unwrap_or_default());
+        (bytes == copies).then_some(())
+    });
+    assert_eq!(saved_files().len(), 6, "{:?}", saved_files());
+    terminal.press("s");
+    terminal.sees("Path of the new file");
+    terminal.press(&format!("\x15{}\r", saved.join("a.txt").display()));
+    terminal.sees("exists");
+    // The question stays, and takes another path.
+    terminal.press(&format!("\x15{}\r", saved.join("b.txt").display()));
+    wait_until("the copy with a new name", || {
+        std::fs::read(saved.join("b.txt"))
+            .ok()
+            .filter(|bytes| bytes == b"second")
+    });
+
+    terminal.press("q");
+    terminal.sees("Links  3  open: l");
+    terminal.press("l");
+    terminal.sees("Type a part of the name");
+    terminal.press("paypal\r");
+    terminal.sees_all(&[
+        "Open evil.example in the browser?",
+        "https://evil.example/login",
+        "The words of the link name another site: paypal.com",
+    ]);
+    assert_eq!(lab.home.calls("open"), "");
+    terminal.press_until("y", "Opening it in another program");
+    wait_until("the browser", || {
+        (lab.home.calls("open") == "https://evil.example/login\n").then_some(())
+    });
+    terminal.press("l");
+    terminal.sees("Type a part of the name");
+    terminal.press("help\r");
+    terminal.sees("To       help@a.example");
+    // ctrl-c keeps the message as a draft.
+    terminal.press("\x03");
+    terminal.sees("Saved in Drafts");
+    search(&mut terminal, "subject:plain");
+    terminal.sees("[INBOX] plain");
+    terminal.press("\r");
+    terminal.sees("To     me@example.com");
+    terminal.press("l");
+    terminal.sees("This message has no links");
+
+    let (one, two) = (
+        lab.home.path().join("one.txt"),
+        lab.home.path().join("two.txt"),
+    );
+    std::fs::write(&one, "one").unwrap();
+    std::fs::write(&two, "two").unwrap();
+    terminal.press("c");
+    terminal.sees("Subject");
+    terminal.paste(&format!("{} {}", one.display(), two.display()));
+    terminal.sees("Attached: one.txt, two.txt");
+    // ctrl-r, then Enter on the first file: only the second must leave.
+    terminal.press("\x12");
+    terminal.sees("Remove a file");
+    terminal.press("\rann@example.com\t\t\tdropped\tOne file\x18");
+    terminal.sees("Send to ann@example.com?");
+    terminal.press_until("y", "Sending");
+    let sent = smtp.received().await;
+    assert_eq!(files_of(&sent.data), [file("two.txt", b"two")]);
+
+    let disk = lab.home.path().join("disk.txt");
+    std::fs::write(&disk, "from the disk").unwrap();
+    let draft = lab.draft(&[
+        "--to",
+        "ann@example.com",
+        "--subject",
+        "Two files",
+        "--attach",
+        &id_of_file(0),
+        "--attach",
+        disk.to_str().unwrap(),
+    ]);
+    let asked = lab.agent(&["send", &draft]);
+    assert_eq!(asked["status"], "pending_approval", "{asked}");
+    terminal.sees(WAITS);
+    terminal.press("A");
+    terminal.sees("disk.txt");
+    terminal.press_until("y", "Approved");
+    let sent = smtp.received().await;
+    let expected = [file("a.txt", b"first"), file("disk.txt", b"from the disk")];
+    assert_eq!(files_of(&sent.data), expected);
 }

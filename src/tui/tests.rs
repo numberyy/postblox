@@ -1,6 +1,7 @@
 //! Tests of the whole program without a terminal and without a daemon: keys
 //! go in, requests and pictures come out.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,6 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::app::{App, Call, Errand};
-use super::composer::Field;
 use super::pictures::Pictures;
 use super::theme::ThemeName;
 use super::view;
@@ -62,6 +62,8 @@ struct Lab {
     account: Account,
     folders: Vec<FolderView>,
     hits: Vec<SearchHit>,
+    /// What the daemon gives with a message of `hits`, besides its head.
+    contents: HashMap<MessageId, Contents>,
     approvals: Vec<Approval>,
     senders: Vec<Sender>,
     drafts: Vec<DraftView>,
@@ -110,6 +112,7 @@ impl Lab {
             account,
             folders,
             hits,
+            contents: HashMap::new(),
             approvals: Vec::new(),
             senders: Vec::new(),
             drafts: Vec::new(),
@@ -182,7 +185,7 @@ impl Lab {
                     .hits
                     .iter()
                     .filter(|hit| hit.message.thread_id == Some(*id))
-                    .map(message_view)
+                    .map(|hit| message_view(hit, self.contents.get(&hit.message.id)))
                     .collect();
                 thread.reverse();
                 json(thread)
@@ -284,16 +287,24 @@ pub(super) fn hit(account: AccountId, folder: FolderId, subject: &str, age: i64)
     }
 }
 
-fn message_view(hit: &SearchHit) -> MessageView {
+/// The files and the number of links of a message.
+#[derive(Clone, Default)]
+struct Contents {
+    attachments: Vec<Attachment>,
+    link_count: usize,
+}
+
+fn message_view(hit: &SearchHit, contents: Option<&Contents>) -> MessageView {
     let subject = hit.message.subject.clone().unwrap_or_default();
+    let contents = contents.cloned().unwrap_or_default();
     MessageView {
         message: Message {
             head: hit.message.clone(),
             text_body: Some(format!("body {subject}\n> quoted")),
         },
         is_cut: false,
-        attachments: Vec::new(),
-        link_count: 0,
+        attachments: contents.attachments,
+        link_count: contents.link_count,
         is_new_sender: hit.is_new_sender,
         sender_warning: hit.sender_warning.clone(),
     }
@@ -1191,12 +1202,11 @@ fn test_message_is_written_from_the_account_of_the_open_mail() {
     lab.sees("From     other@example.com");
 }
 
-/// One open message with these files.
-fn with_files(names: &[&str]) -> Lab {
+/// One open message with these files and this number of links.
+fn with_contents(names: &[&str], link_count: usize) -> Lab {
     let mut lab = Lab::new(&["One"]);
-    lab.key(KeyCode::Enter);
     let message_id = lab.hits[0].message.id;
-    let files = names.iter().map(|name| Attachment {
+    let attachments = names.iter().map(|name| Attachment {
         id: AttachmentId::new(),
         message_id,
         filename: (*name).into(),
@@ -1207,18 +1217,29 @@ fn with_files(names: &[&str]) -> Lab {
         storage_path: format!("/x/{name}"),
         created_at: Utc::now(),
     });
-    lab.app.reader.as_mut().unwrap().messages[0].attachments = files.collect();
+    let contents = Contents {
+        attachments: attachments.collect(),
+        link_count,
+    };
+    lab.contents.insert(message_id, contents);
+    lab.key(KeyCode::Enter);
     lab
 }
 
-/// Answer the request for a file of the open message.
+/// One open message with these files.
+fn with_files(names: &[&str]) -> Lab {
+    with_contents(names, 0)
+}
+
+/// Answer the request for a file of a message.
 fn reply_file(lab: &mut Lab, text: Option<&str>) {
     let Some(Op::AttachmentGet { id }) = lab.calls.last().map(|call| call.op.clone()) else {
         panic!("no file is wanted");
     };
-    let mut files = lab.app.reader.as_ref().unwrap().messages[0]
-        .attachments
-        .iter();
+    let mut files = lab
+        .contents
+        .values()
+        .flat_map(|contents| &contents.attachments);
     let view = AttachmentView {
         attachment: files.find(|file| file.id == id).unwrap().clone(),
         text: text.map(str::to_string),
@@ -1234,8 +1255,7 @@ fn test_head_of_a_message_names_its_files_and_links() {
     assert!(!lab.screen().contains("Links"));
     let names: Vec<String> = (1..=7).map(|number| format!("{number}.txt")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut lab = with_files(&names);
-    lab.app.reader.as_mut().unwrap().messages[0].link_count = 3;
+    let mut lab = with_contents(&names, 3);
     lab.sees("5.txt (5 B)");
     lab.sees("and 2 more  see them: o  save all: S");
     lab.sees("Links  3  open: l");
@@ -1330,8 +1350,7 @@ fn link(text: &str, url: &str, named_host: Option<&str>) -> Link {
 
 /// One open message whose links were asked for.
 fn with_links(links: &[Link]) -> Lab {
-    let mut lab = with_files(&[]);
-    lab.app.reader.as_mut().unwrap().messages[0].link_count = links.len();
+    let mut lab = with_contents(&[], links.len());
     lab.press("l");
     lab.reply(Ok(serde_json::to_value(links).unwrap()));
     lab
@@ -1357,9 +1376,8 @@ fn test_link_opens_only_after_its_address_was_shown() {
 
 #[test]
 fn test_mail_link_starts_a_message_and_no_link_says_so() {
-    let lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
-    let composer = lab.app.composer.as_ref().unwrap();
-    assert_eq!(composer.line(Field::To).text(), "help@a.example");
+    let mut lab = with_links(&[link("Help", "mailto:help@a.example?subject=x", None)]);
+    lab.sees("To       help@a.example");
     let mut lab = with_files(&[]);
     lab.press("l");
     lab.sees("This message has no links");
@@ -1468,14 +1486,15 @@ fn test_request_to_unsubscribe_shows_the_target_and_gets_no_rule() {
 
 #[test]
 fn test_mail_with_a_person_is_hidden_after_the_rule_was_shown() {
-    let mut lab = with_files(&[]);
     for (from, to) in [
         ("ann@example.com", "me@example.com"),
         ("ME@example.com", "ann@example.com"),
     ] {
-        let head = &mut lab.app.reader.as_mut().unwrap().messages[0].message.head;
+        let mut lab = Lab::new(&["One"]);
+        let head = &mut lab.hits[0].message;
         head.from_addr = from.into();
         head.to_addrs = vec![to.to_string()].into();
+        lab.key(KeyCode::Enter);
         lab.press("h");
         lab.sees("deny read with ann@example.com");
         lab.key(KeyCode::Enter);
@@ -1499,28 +1518,24 @@ fn test_dropped_files_are_attached_and_one_can_be_removed() {
     lab.press("c");
     lab.app.on_paste(&format!("{root}/a.txt '{root}/b c.txt'"));
     lab.sees("Attached: a.txt, b c.txt. Remove: ctrl-r");
+    lab.sees("Files    2: a.txt, b c.txt");
     lab.app.on_paste("ann@example.com");
-    let files = |lab: &Lab| {
-        let composer = lab.app.composer.as_ref().unwrap();
-        let files = composer.files.iter();
-        files.map(|file| file.name.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(files(&lab), names);
+    lab.sees("To       ann@example.com");
     lab.control('r');
     lab.sees("Remove a file");
     lab.key(KeyCode::Enter);
-    assert_eq!(files(&lab), ["b c.txt"]);
+    // The end of the row: no other file follows.
+    lab.sees("Files    b c.txt  ");
+    // The last file goes without a question, and then there is none.
     lab.control('r');
-    assert!(files(&lab).is_empty());
     lab.control('r');
     lab.sees("This message has no files");
 
     lab.control('a');
     lab.app.on_paste(&format!("{root}/b\\ c.txt"));
     lab.key(KeyCode::Enter);
-    assert_eq!(files(&lab), ["b c.txt"]);
-    let to = lab.app.composer.as_ref().unwrap().line(Field::To);
-    assert_eq!(to.text(), "ann@example.com");
+    lab.sees("Files    b c.txt  ");
+    lab.sees("To       ann@example.com");
 }
 
 #[test]
