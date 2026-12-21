@@ -709,6 +709,62 @@ async fn test_interrupted_first_download_goes_on_and_shows_the_newest_mail_first
 }
 
 #[tokio::test]
+async fn test_long_download_selects_its_folder_once() {
+    let lab = Lab::started().await;
+    let total = 2 * STEP_MESSAGES + 50;
+    for n in 1..=total {
+        lab.server
+            .state()
+            .deliver("INBOX", mail(&format!("{n}@x"), "", ""));
+    }
+    let before = lab.server.state().selects;
+    lab.settle().await;
+    assert_eq!(lab.list("INBOX").await.len(), total);
+    // The inbox for the download, each of the 5 folders for the pass that
+    // the request asked for, and the inbox again at the end.
+    assert_eq!(lab.server.state().selects - before, 1 + 5 + 1);
+}
+
+#[tokio::test]
+async fn test_command_during_a_long_download_leaves_the_download_in_its_folder() {
+    let lab = Lab::new().await;
+    lab.server
+        .state()
+        .deliver("Archive", mail("a@x", "Subject: archived\r\n", ""));
+    lab.start().await;
+    let archived = lab.message("Archive", 1).await.head.id;
+    let total = 4 * STEP_MESSAGES as i64;
+    for n in 1..=total {
+        let subject = format!("Subject: s{n}\r\n");
+        lab.server
+            .state()
+            .deliver("INBOX", mail(&format!("{n}@x"), &subject, ""));
+    }
+    let mut progress = Listener::new(&lab.hub, Topic::AccountSynced);
+    lab.server.change(|_| {});
+    progress.next().await;
+    lab.request(|reply| Command::SetFlags {
+        ids: vec![archived],
+        add: vec!["\\Seen".into()],
+        remove: vec![],
+        reply,
+    })
+    .await
+    .unwrap();
+    lab.settle().await;
+
+    assert_eq!(lab.server.state().message("Archive", 1).flags, ["\\Seen"]);
+    let inbox = lab.list("INBOX").await;
+    assert_eq!(inbox.len() as i64, total);
+    // The Archive has a message with UID 1 too.
+    let wrong: Vec<_> = inbox
+        .iter()
+        .filter(|(subject, uid)| *subject != format!("s{uid}"))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test]
 async fn test_reply_that_is_downloaded_first_is_in_the_same_thread() {
     let lab = Lab::new().await;
     {

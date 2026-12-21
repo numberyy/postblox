@@ -27,6 +27,8 @@ pub struct State {
     pub logins: u32,
     /// Number of `FETCH` commands so far.
     pub fetches: u32,
+    /// Number of `SELECT` commands so far.
+    pub selects: u32,
     /// A message that arrives in the same folder during the next `FETCH`.
     /// Sessions that wait do not hear of it.
     pub arrives_during_fetch: Option<Vec<u8>>,
@@ -151,6 +153,7 @@ impl FakeServer {
                 login_refusal: "[AUTHENTICATIONFAILED] wrong password",
                 logins: 0,
                 fetches: 0,
+                selects: 0,
                 arrives_during_fetch: None,
                 undelivered: HashSet::new(),
                 refuses_changes: false,
@@ -234,7 +237,8 @@ impl ImapSession for Session {
 
     async fn select(&mut self, folder: &str) -> Result<FolderState, ImapError> {
         self.selected = folder.to_string();
-        let state = self.read()?;
+        let mut state = self.read()?;
+        state.selects += 1;
         let Some(folder) = state.folders.get(folder) else {
             return Err(ImapError::Refused("no such folder".into()));
         };

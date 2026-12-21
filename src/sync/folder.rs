@@ -197,7 +197,17 @@ impl FolderPass {
         }))
     }
 
-    /// Download the next messages. Returns `false` when nothing is left.
+    /// Select the folder again, after a command selected another one.
+    pub(super) async fn select(&self, session: &mut dyn ImapSession) -> Result<(), SyncError> {
+        let state = session.select(&self.folder.name).await?;
+        if state.uid_validity != self.server.uid_validity {
+            return Err(SyncError::FolderRebuilt(self.folder.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Download the next messages of the selected folder. Returns `false`
+    /// when nothing is left.
     pub(super) async fn step(
         &mut self,
         pool: &SqlitePool,
@@ -219,10 +229,6 @@ impl FolderPass {
             return Ok(false);
         }
 
-        let state = session.select(&self.folder.name).await?;
-        if state.uid_validity != self.server.uid_validity {
-            return Err(SyncError::FolderRebuilt(self.folder.name.clone()));
-        }
         let mut fetched = download(session, &wanted).await?;
         fetched.retain(|message| wanted.remove(&message.uid));
         self.report.failed += wanted.len() as u64;

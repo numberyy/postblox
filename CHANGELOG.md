@@ -78,6 +78,8 @@ release.
   together, for example during a sync, not one time for each of them.
 - A first sync takes about half the time. The conversation of a message is found
   with one query, not with two for each `Message-ID` that the message names.
+- A long download opens its folder on the server one time, not again for each
+  100 messages. It opens it again only after a change that you asked for.
 - Rust 1.98 is the oldest version that works. All dependencies are new.
 
 ### Fixed

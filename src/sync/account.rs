@@ -387,7 +387,9 @@ impl AccountTask {
             return Ok(false);
         };
         while pass.step(&self.pool, &self.hub, session).await? {
-            self.run_commands(session).await?;
+            if self.run_commands(session).await? {
+                pass.select(session).await?;
+            }
         }
         let report = pass.finish(&self.pool).await?;
         self.work.report += report;
@@ -419,15 +421,19 @@ impl AccountTask {
         }
     }
 
-    async fn run_commands(&mut self, session: &mut dyn ImapSession) -> Result<(), SyncError> {
+    /// Returns whether a command started. It can have selected another
+    /// folder, also when it failed.
+    async fn run_commands(&mut self, session: &mut dyn ImapSession) -> Result<bool, SyncError> {
+        let mut has_started = false;
         loop {
             while let Ok(command) = self.commands.try_recv() {
                 self.work.commands.push_back(command);
             }
             let Some(command) = self.work.commands.pop_front() else {
-                return Ok(());
+                return Ok(has_started);
             };
             if !command.is_abandoned() {
+                has_started = true;
                 self.execute(session, command).await?;
             }
         }
