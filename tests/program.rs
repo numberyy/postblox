@@ -1,6 +1,9 @@
 //! The real program as a person and an agent start it: the daemon, the
 //! command line, the MCP server and the mail program, in an empty directory.
 
+// In this binary, so that a build links one test program less.
+#[path = "program/gmail_oauth_live.rs"]
+mod gmail_oauth_live;
 mod support;
 
 use std::path::Path;
