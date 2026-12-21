@@ -105,6 +105,14 @@ criterion = { version = "0.8", default-features = false }
 rustix = { version = "1.1.6", features = ["pty", "stdio", "termios"] }
 tokio = { version = "1", features = ["test-util"] }
 
+# Backtraces keep the files and lines of postblox. For a debugger, set
+# CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = "z"
 lto = true
