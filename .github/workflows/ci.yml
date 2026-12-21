@@ -107,7 +107,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo +1.98.0 build --workspace --locked --all-targets --all-features
+      - run: cargo +1.98.0 check --workspace --locked --all-targets --all-features
 
   deny:
     name: cargo-deny
